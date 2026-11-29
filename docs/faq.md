@@ -467,7 +467,7 @@ sudo update-initramfs -u     # Fedora/RHEL: sudo dracut -f
 | 状态 | 常见于 | 睡眠期间 GPU 供电 | 唤醒后 | 处理 |
 | --- | --- | --- | --- | --- |
 | S0 工作态（熄屏/锁屏） | 所有机器 | 保留 | 解锁不受影响 | 无需处理 |
-| S0ix / 现代待机（Modern Standby） | 近年笔记本 | 可被驱动运行时电源管理降入 D3cold（rail 掉电） | 多数掉；选择器回厂（有带金丝雀判据的保留反例，见下方机制说明） | 先只读检查，多数可用 `--reapply` 修回 |
+| S0ix / 现代待机（Modern Standby） | 近年笔记本 | 可被驱动运行时电源管理降入 D3cold（rail 掉电） | 多数掉；选择器回厂（已有多个带金丝雀判据的保留反例，见下方机制说明） | 先只读检查，多数可用 `--reapply` 修回 |
 | S3 传统睡眠 | 多数台式机 BIOS 的"睡眠" | CPU 停、内存保电；主板上哪些芯片/设备断电因平台而异（多数台式机 dGPU 掉） | 通常掉（与 GPU rail 是否掉一致） | 同上，视检查结果 |
 | S4 休眠 / 快速启动"关机" | 笔记本休眠、Win10/11 默认快速启动 | 全机断电 | 必然掉，等同冷启动 | 同上，视检查结果 |
 
@@ -476,7 +476,8 @@ sudo update-initramfs -u     # Fedora/RHEL: sudo dracut -f
 几点机制说明：
 
 - **判据是 rail 是否掉电，不是"睡没睡"**。S0ix 名义上停在 S0，但 dGPU 空闲时可被独立断电（与 Linux 的 RTD3 同机制，见[上一节](#linux)）；S3 停掉 CPU、丢失芯片组上下文，保留内存自刷新供电；主板上哪些芯片/设备断电因平台而异（多数台式机 dGPU 掉）。两者在唤醒后的表现可能一样：选择器被 devinit 重新推导回厂。
-- **S0ix 不必然掉——首个带金丝雀判据的保留现场（2026-11-20，[#99](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/99#issuecomment-7041057712)）**：GA104M `249D`（神舟 NH5xEPER，混合无 MUX）在 v2.1.12-rc3 上"开始 → 电源 → 睡眠"四轮全部存活、金丝雀 `intact`——其中一轮**删除 `EnableRuntimePowerManagement` 键后**照常保留。金丝雀完好意味着整个睡眠→唤醒周期无 FLR/SBR、无断轨、无写入：该机的 S0ix 路径对 dGPU 保电，"通常掉"在这台机上不发生——睡眠掉锁按平台分布，不是定律。同机 v2.1.6 一次唤醒即丢且**形状不同**：门关 + SS 非覆盖值（`0x03000141`/`0x7`）——落机制表第 1/2 行（回开机基线）或第 3 行（重推导），`--reapply` 会被 `REFUSED: gate closed` 拒绝，只能重跑 U 盘事务；该轮丢失归因未定（v2.1.6 在 GA10x 上交棒本就门开，重锁是 Turing 臂专属，机制表第 7 行），单次负样本不足以判版本因果，判读仍以同 boot 锁态基线 + 金丝雀 + `POWER:` 为准。注意旧载具（< v2.1.11-diag1）没有金丝雀写者，其 boot 上金丝雀读到 `0x0/0x0` 是"从未武装"的默认态，ssdiag 的罐头复位判读在该场景是假阳性。
+- **S0ix 不必然掉——首个带金丝雀判据的保留现场；同机亦有逐循环掉锁弧（2026-11-20→11-29，[#99](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/99#issuecomment-7041057712)）**：GA104M `249D`（神舟 NH5xEPER，混合无 MUX，S0ix 为唯一睡眠状态）。**保留侧**：v2.1.12-rc3 四轮睡眠唤醒全存活、金丝雀 `intact`（含一轮删 `EnableRuntimePowerManagement` 键后仍保留）——该机 rc3 下 S0ix 对 dGPU 保电。**掉锁侧（v2.1.6 载具，3 丢/1 保）**：①锁态基线已补（普通 boot、EFI 完全不参与）——唤醒后丢失值与出厂基线**四位逐位相同**（`0xffffff8f`/`0x03000141`/`0x7`/`0x00400080`），非 #99 清零型（`SS=0x0/0x0`）；②**同一 boot 内一保一丢**（第 2 次睡眠 166 s 存活、第 3 次 39 s 丢失，中间无重启）——boot 级变量（载具/交棒态/开机条件）全部排除，丢失是**逐次 standby 循环**的属性；③丢失的都在 39–80 s 短睡、唯一保住的是 166 s 长睡（深度相关性=候选方向，未证实）；④四轮 nvlddmkm 事件全程 0 条（不经 PF FLR）。判读：v2.1.6 与 rc3 的分叉与载具门态无关（GA10x 交棒本就门开），更可能是轮次/时序变量与载具残差混在——**是逐循环属性不是载具属性**。"是否回基线 vs devinit 重推导"仍未切开（事后读回同值，需同 boot 预驱动采样；报告者有 ONSTART 取证任务方案可选）。旧载具（< v2.1.11-diag1）无金丝雀写者：其 boot 上金丝雀读 `0x0/0x0` 是"从未武装"默认态，ssdiag 罐头复位判读在该场景是假阳性。**用户侧口径不变**：单机分型不改变「睡眠一般丢锁」的事实——不想折腾仍按处置表禁用睡眠/改休眠；本条是机理判别记录，不是逃生口。
+- **第二个 S0ix 保留现场 + 首探假锁陷阱（2026-11-29，[D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)，RTX 4080 Laptop `27e0` / G733PZ）**：独显直连机器在 00:30 重放后进入 S0ix 约 10 h（03:34 入睡、13:34 唤醒），无重启、无重放（uptime 47,728 s；内部卷 `loader.log` 与 00:30 存档 SHA-256 逐字节相同）。唤醒后 **13:36 首探**读到 `SS0=0x42212026`/`SS1=5`/`READOUT=0x00410080`/canary `0x0/0x0`；**13:42**（中间一次 6 s 睡眠/恢复）未重放即读回 `0x88888888`/`8`/`0`/canary intact。判读：解锁确实活过 10 h S0ix；但 canary 无写者能在无重放时把它从 `0/0` 恢复，故 13:36 是驱动重初始化期/BAR 未就绪的**无效或部分读**（当时卡 PMCSR=D0，排除 D3 掉电），`0x42212026` 不能当作第三个真实状态。**操作**：长待机唤醒后至少取两次一致读数（或等几分钟/再做一次短睡眠恢复）再判锁；首探“锁定”不要急着重跑事务。
 - **FLR 不掉、掉电掉**：解锁写活在 AON（常开岛），事务内 FLR 后选择器存活是设计判据；但 AON 不活过失电——所以"重启进不了系统就丢"和"睡眠唤醒丢"可以是同一件事。运行时同理：Linux 驱动发起的 FLR+GSP 重初始化复位恢复多轮不掉（2026-11-21 GA102 实测，见[机制盘点](#relock)节）——挂死恢复不必重跑 U 盘，rail 在位即可。
 - **门与选择器要分开判**：唤醒后 Ampere/Ada 常见形态是 FEAT 门仍开、SS 值回厂——跑 [系统内检查](#ssdiag)确认后用 `ssdiag --reapply` 写回即可，不必重跑 U 盘；若门已锁或设备不可读，说明 rail 确实掉了，需重跑 U 盘事务。**全机断电路径（S4 休眠 / 快速启动）必然门锁**：AON 岛不活过失电，此时 `--reapply` 会以 `REFUSED: gate closed` 拒绝——这是正确判读不是工具故障，唯一恢复 = 重跑 U 盘事务（D#129 用户侧实证）。Turing 的 ssdiag 保持只读（其 SS 覆盖值在驱动加载后持久，devinit 重推导行为不同）。
 - **不想让它掉**：台式机可在 BIOS/驱动侧避免空闲掉电；笔记本 S0ix 机器可关掉"现代待机"（部分固件提供）或接受唤醒后 reapply。Linux 侧对应配置见 [RTD3 节](#linux)。
@@ -564,9 +565,9 @@ USB4 隧道**直挂** eGPU（ASM2464PD，非独立 JHL 桥；[D#297](https://git
 
 三条边界，不看清就会对后面的步骤产生错误预期：
 
-- **自签不解决 `ssdiag`**。`pmxdrv.sys` 是 Intel/COMODO 2018 交叉签名、没有微软根，`tools/ssdiag/README.md` 的原话是 load is **expected** to be refused；它列的三个豁免（≤1607 升级来的系统 / Secure Boot 关闭 / 签名证书早于 2015-07-29）在这张 2018-10-24 签发的叶证书上都不成立。所以 SB 常开时，系统内读回走 `loader.log` 的 `HANDOFF-OUT`。Linux 侧 `tools/diag-unlock.py` 是零驱动路径，但**没有人在 Secure Boot 开启状态下验证过它**。要 `ssdiag --reapply` 修回锁，仍需临时关一次 SB。
+- **自签不解决 `ssdiag`**。`pmxdrv.sys` 是 Intel/COMODO 2018 交叉签名、没有微软根，`tools/ssdiag/README.md` 的原话是 load is **expected** to be refused；它列的三个豁免（≤1607 升级来的系统 / Secure Boot 关闭 / 签名证书早于 2015-07-29）在这张 2018-10-24 签发的叶证书上都不成立。所以 SB 常开时，系统内读回默认走 `loader.log` 的 `HANDOFF-OUT`；`ssdiag` 仍可能加载（见下方两例反例），但不能依赖。Linux 侧 `tools/diag-unlock.py` 是零驱动路径，但**没有人在 Secure Boot 开启状态下验证过它**。要 `ssdiag --reapply` 修回锁，仍需临时关一次 SB。
 
-  **一个反例数据点（2026-11-09，[bailu974 的记录](https://github.com/bailu974/nv-uefi-unlocker-on-SecureBoot)）**：一台 Insyde 笔记本（COLORFIRE MEOW R15 24）在 Secure Boot 开启下，`ssdiag` 打印了这条预置警告，**但驱动实际加载成功**——末尾有 `driver service removed`，且 `0x823xxx` 的 MMIO 读数完整（读不出这些值就说明驱动没在）。机理未知（该机的 DSE/漏洞驱动 blocklist 状态未采集），**默认预期仍是"被拒"**，但请把这条警告当作提示而非判词：看末尾的 `driver service removed` 与寄存器读数是否完整再下结论，回报时请附上你的结果是"加载成功"还是"被拒"——这能把上表往任一方向推。
+  **一个反例数据点（2026-11-09，[bailu974 的记录](https://github.com/bailu974/nv-uefi-unlocker-on-SecureBoot)）**：一台 Insyde 笔记本（COLORFIRE MEOW R15 24）在 Secure Boot 开启下，`ssdiag` 打印了这条预置警告，**但驱动实际加载成功**——末尾有 `driver service removed`，且 `0x823xxx` 的 MMIO 读数完整（读不出这些值就说明驱动没在）。机理未知（该机的 DSE/漏洞驱动 blocklist 状态未采集），**默认预期仍是"被拒"**，但请把这条警告当作提示而非判词：看末尾的 `driver service removed` 与寄存器读数是否完整再下结论，回报时请附上你的结果是"加载成功"还是"被拒"——这能把上表往任一方向推。 **第二个反例（2026-11-28，[D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)，ASUS ROG Strix G733PZ，RTX 4080 Laptop）**：该机主配置为 SB off；排查轮在 `UEFISecureBootEnabled=1`、HVCI on、vulnerable-driver blocklist on 下，`ssdiag` 驱动同样加载成功并读到真实 `0x823xxx`（非 `0xbadf`）。DSE/SetupMode/db/dbx 状态未采集，机理仍未知；默认预期仍是“被拒”，请按末尾 `driver service removed` 与寄存器读数判读。
 - **反作弊此前不保证，现有首个 Vanguard 实测通过**。自签不改 Secure Boot 的状态位；据维护者陈述 Vanguard（LoL）看的就是这个状态位。**2026-11-14 首个实测**：MOK+shim 路线下 Riot Vanguard 内核驱动干净加载、零 VAN9001/VAN9003（[D#243](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/243)，N=1 单机单游戏）——ACE 系仍未测，别把单点外推成保证。ACE 系校验 TPM/PCR[7] 链式记录，自签链的度量与原厂引导不同，不保证通过（机制与「刷进固件」的对比见下文[两条路的度量代价](#secureboot-vs-ffs)）。
 - **换版本必须重签**：签名后改一个字节即失效；`*.bin` 资产不参与 PE 校验，不需要签。
 
@@ -741,12 +742,12 @@ ACE 系（腾讯）用的是内核驱动 + 服务端策略，它可能同时看�
 | 发布件缺 `.sbat` | 本项目核对 v2.1.10 / v2.1.12-rc6 产物节表；#210 真机确认缺节时 shim 只回 `0x1A`；D#287 在 rc6 上按 `0x140093000` 补节后通过 | 已验证（产物层 + 真机） |
 | 第 0 步的 `openssl` 命令 | 本项目执行（OpenSSL 4.0.3） | 已验证 |
 | 路线 A（db 自签） | 二手反馈，无日志、无主板型号 | 未复现、未执行 |
-| Secure Boot 开启 + `ssdiag` | `tools/ssdiag/README.md`：expected to be refused；#210 据此选择不加载 | 未实测（#210 明确标 not verified） |
+| Secure Boot 开启 + `ssdiag` | `tools/ssdiag/README.md`：expected to be refused；#210 据此选择不加载；**两例反例：bailu974（2026-11-09）与 [D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)（2026-11-28，G733PZ，SB=1/HVCI on/blocklist on）均加载成功并读到真实 `0x823xxx`** | 两例反例，机理未知；默认预期仍是被拒 |
 | Secure Boot 开启 + `diag-unlock.py` | 无 | 未验证 |
 | 反作弊（Vanguard / ACE） | Vanguard 侧已有单个实测：MOK+shim 路线下 `vgk.sys`/`vgc` 干净加载、零 VAN 错误（[D#243](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/243)，2026-11-14）；ACE 系仍无实测 | 单点实测，N=1 |
 | 固件内置 FFS 路线 | `docs/dxe-driver-ffs-feasibility.md`（设计、风险、PCR[1]/BitLocker 影响） | 未实机验证 |
 | 路线 C（按文件信任） | [bailu974 记录](https://github.com/bailu974/nv-uefi-unlocker-on-SecureBoot)：Insyde 文件信任 + Enforce，全链跑通 | 一台机；本项目未复现 |
-| `ssdiag` 在 SB 开启下加载成功 | 同上记录：预置警告打印但驱动加载、MMIO 读数完整 | 一台机反例；机理未知，默认预期仍是被拒 |
+| `ssdiag` 在 SB 开启下加载成功 | 同上记录 + [D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)：预置警告打印但驱动加载、MMIO 读数完整 | 两台机反例；机理未知，默认预期仍是被拒 |
 | 内置 ESP + 改写 `Boot0000`（固件拒建新 `BootXXXX`，`err=87`） | 同上记录：`Boot2001` 兜底 + 备份脚本 | 一台机；偏离 README 纪律，自担风险 |
 
 跑了任一条路，欢迎回报**主板型号**、**`ssdiag` 是否被拒**、**BitLocker 是否弹过恢复密钥**、**`diag-unlock.py` 在 SB 开启下是否可读**——这四项各自能把上面的行往前推一格。
