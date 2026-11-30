@@ -1,10 +1,10 @@
-use falcgen::{decode, isa, scan};
+use falcgen::{compo, decode, isa, scan};
 use std::collections::BTreeMap;
 use std::process::ExitCode;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: falcgen dis <file> [--base <va>] [--crypt] [--all-offsets]\n       falcgen scan <file> --base <va> [--crypt] [--check <va>,<va>,...]\n       falcgen lst-compare <file> <reference.lst> --base <va>\n       falcgen run <file> --base <va> [--trace] [--steps N] [--sig-len N] [--sig-hex XX..] [--break <pc>] [--no-stop-after-dma]\n       falcgen synth [--family tu102|tu11x|ga102|ad102] (--writes <addr>=<val>,... | --gate ss | --gate bar1 --bar1-size <GiB>) [--marker <hex>] [--golden <file>] [--out <file>]"
+        "usage: falcgen dis <file> [--base <va>] [--crypt] [--all-offsets]\n       falcgen scan <file> --base <va> [--crypt] [--check <va>,<va>,...]\n       falcgen composite <file> --base <va> [--crypt] [--max-depth N] [--dump <file>]\n       falcgen lst-compare <file> <reference.lst> --base <va>\n       falcgen run <file> --base <va> [--trace] [--steps N] [--sig-len N] [--sig-hex XX..] [--break <pc>] [--no-stop-after-dma]\n       falcgen synth [--family tu102|tu11x|ga102|ad102] (--writes <addr>=<val>,... | --gate ss | --gate pivot [--writes ...] | --gate pivot-10w | --gate pivot-cycle --cycle-count N [--cycle-period P] [--cycle-phase S] [--cycle-base HEX] [--cycle-target HEX] | --gate six [--writes <addr>=<val>,... (1..=6)] | --gate restore (ga102, 46-write max-restore) | --gate bar1 --bar1-size <GiB> | --gate dive [--dive-hops N] (ad102 zero-write walk probe)) [--marker <hex>] [--golden <file>] [--out <file>]"
     );
     std::process::exit(2);
 }
@@ -31,6 +31,7 @@ fn main() -> ExitCode {
         Some("synth") => cmd_synth(&args[1..]),
         Some("dis") => cmd_dis(&args[1..]),
         Some("scan") => cmd_scan(&args[1..]),
+        Some("composite") => cmd_composite(&args[1..]),
         Some("lst-compare") => cmd_lst_compare(&args[1..]),
         Some("run") => cmd_run(&args[1..]),
         _ => usage(),
@@ -55,6 +56,12 @@ fn cmd_synth(args: &[String]) {
     let mut golden: Option<String> = None;
     let mut out: Option<String> = None;
     let mut family = "tu102".to_string();
+    let mut cycle_count: Option<usize> = None;
+    let mut dive_hops: Option<usize> = None;
+    let mut cycle_period = 32u32;
+    let mut cycle_phase = 0u32;
+    let mut cycle_base = 0xC0DE_1000u32;
+    let mut cycle_target = 0x1480u32;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -62,6 +69,24 @@ fn cmd_synth(args: &[String]) {
             "--gate" => gate = Some(it.next().expect("--gate value").to_string()),
             "--bar1-size" => {
                 bar1_size = Some(parse_gib(it.next().expect("--bar1-size value")))
+            }
+            "--cycle-count" => {
+                cycle_count = Some(parse_num(it.next().expect("--cycle-count value")) as usize)
+            }
+            "--dive-hops" => {
+                dive_hops = Some(parse_num(it.next().expect("--dive-hops value")) as usize)
+            }
+            "--cycle-period" => {
+                cycle_period = parse_num(it.next().expect("--cycle-period value")) as u32
+            }
+            "--cycle-phase" => {
+                cycle_phase = parse_num(it.next().expect("--cycle-phase value")) as u32
+            }
+            "--cycle-base" => {
+                cycle_base = parse_num(it.next().expect("--cycle-base value")) as u32
+            }
+            "--cycle-target" => {
+                cycle_target = parse_num(it.next().expect("--cycle-target value")) as u32
             }
             "--marker" => {
                 marker_arg = Some(parse_num(it.next().expect("--marker value")) as u32)
@@ -82,8 +107,8 @@ fn cmd_synth(args: &[String]) {
         );
         std::process::exit(2);
     }
-    if gate.is_some() && writes_s.is_some() {
-        eprintln!("falcgen synth: --gate and --writes are mutually exclusive");
+    if gate.is_some() && writes_s.is_some() && !matches!(gate.as_deref(), Some("pivot") | Some("six")) {
+        eprintln!("falcgen synth: --gate and --writes are mutually exclusive (except --gate pivot, whose secondary pitches the writes parameterize, and --gate six, whose frame slots the writes fill)");
         std::process::exit(2);
     }
 
@@ -96,6 +121,137 @@ fn cmd_synth(args: &[String]) {
         Some("ss") => {
             gate_desc = "ss (stock per-family unlock chain)".to_string();
             falcgen::synth::preset_ss(&family).expect("ss preset exists for every family")
+        }
+        Some("pivot-10w") => {
+            if family != "tu102" {
+                eprintln!("falcgen synth: --gate pivot-10w is tu102-only (the field-proven no-close chain)");
+                std::process::exit(2);
+            }
+            gate_desc = "pivot-10w (FIELD-PROVEN 10-write NO-CLOSE chain: SS1 arm + WPR2 HI clear/LO restore-cold + SEC2 unprotect x2 + five SW_SCRATCH depth markers, NO relock tail; the bytes both driver stacks accepted on the TU106 bench 2026-11-30, sha 2036fd08)".to_string();
+            falcgen::synth::PIVOT_TENW_NOCLOSE.to_vec()
+        }
+        Some("pivot-cycle") => {
+            if family != "tu102" && family != "ga102" {
+                eprintln!("falcgen synth: --gate pivot-cycle is tu102|ga102-only (the depth validator rides each family's pivot pitch grid)");
+                std::process::exit(2);
+            }
+            let n = cycle_count.unwrap_or_else(|| {
+                if family == "ga102" {
+                    eprintln!("falcgen synth: --gate pivot-cycle requires --cycle-count <N> (3..=59 for ga102; FIELD-PROVEN - depth59 delivered 59/59 on GA106, WITNESS 0xc0de2019 = the exact full-traversal value)");
+                } else {
+                    eprintln!("falcgen synth: --gate pivot-cycle requires --cycle-count <N> (11..=328; FIELD-proven to the 328 geometric bound, attempt10)");
+                }
+                std::process::exit(2);
+            });
+            if cycle_period < 2 {
+                eprintln!("falcgen synth: --cycle-period must be >= 2 (a period-2 death only narrows the position to odd/even)");
+                std::process::exit(2);
+            }
+            gate_desc = if family == "ga102" {
+                format!(
+                    "pivot-cycle ga102 (DEPTH VALIDATOR on the base-pivot grid: {n} writes - the PLM flip in-window, then {} cycle writes to 0x{cycle_target:x} <- 0x{cycle_base:x}+((j+{cycle_phase}) mod {cycle_period}); full traversal reads back 0x{:x}, a mid-chain death leaves the last-write residue (re-run at --cycle-phase {half} to CRT-localize); FIELD-PROVEN - attempt B6: depth59 delivered 59/59, WITNESS 0xc0de2019)",
+                    n - 1,
+                    falcgen::synth::ga102_pivot_cycle_expected(n, cycle_period, cycle_phase, cycle_base),
+                    half = cycle_period / 2,
+                )
+            } else {
+                format!(
+                    "pivot-cycle (DEPTH VALIDATOR: {n} writes - the field-proven no-close prefix in slots 1-10, then {} cycle writes to 0x{cycle_target:x} <- 0x{cycle_base:x}+((j+{cycle_phase}) mod {cycle_period}); full traversal reads back 0x{:x}, a mid-chain death leaves the last-write residue (re-run at --cycle-phase {half} to CRT-localize)",
+                    n - 10,
+                    falcgen::synth::pivot_cycle_expected(n, cycle_period, cycle_phase, cycle_base),
+                    half = cycle_period / 2,
+                )
+            };
+            if family == "ga102" {
+                falcgen::synth::ga102_pivot_cycle_writes(n, cycle_period, cycle_phase, cycle_base, cycle_target)
+            } else {
+                falcgen::synth::pivot_cycle_writes(n, cycle_period, cycle_phase, cycle_base, cycle_target)
+            }
+        }
+        Some("pivot") => {
+            match family.as_str() {
+                "tu102" => {
+                    gate_desc = "pivot (FIELD-PROVEN stockflow multi-write chain: fill=0xCBD, pop-r0-r6 pivot to the 0xC100 secondary stack, pitch grid to 328 writes; unlocked the TU106 bench 2026-11-30, depth-150/328 both completed on silicon)".to_string();
+                }
+                "ga102" => {
+                    gate_desc = "pivot (GA102 base-pivot lane, FIELD-PROVEN on GA106 2026-11-30: the bendy2/90HX-stockflow chain + the -0x1344 popper pivot to the secondary grid @0xE074; capacity 59; attempt B6 depth59 delivered 59/59 with WITNESS 0xc0de2019 = the exact full-traversal value - the landing-height question closed; the B2/B4 canary zeros were the post-walk erase race, not non-delivery)".to_string();
+                }
+                other => {
+                    eprintln!("falcgen synth: --gate pivot is not available for family '{other}' (tu102 field-proven to 328; ga102 to 59; tu11x census-closed: no mov-sp carrier, no big-imm hop, every negative-imm net stride odd - docs/pivot-research.md; ad102 five walls incl. the silicon alignment wall)");
+                    std::process::exit(2);
+                }
+            }
+            // --writes (when given) parameterizes the secondary-stack pitches
+            match writes_s {
+                Some(s) => s
+                    .split(',')
+                    .filter(|x| !x.is_empty())
+                    .map(|w| {
+                        let (a, v) = w.split_once('=').unwrap_or((w, "0"));
+                        (
+                            u32::from_str_radix(a.trim().trim_start_matches("0x"), 16)
+                                .expect("addr"),
+                            u32::from_str_radix(v.trim().trim_start_matches("0x"), 16)
+                                .unwrap_or(0),
+                        )
+                    })
+                    .collect(),
+                None => Vec::new(),
+            }
+        }
+        Some("six") => {
+            if !matches!(family.as_str(), "tu102" | "tu11x" | "ga102" | "ad102") {
+                eprintln!("falcgen synth: --gate six is tu102|tu11x|ga102|ad102-only (the recipes.c direct-entry grammar)");
+                std::process::exit(2);
+            }
+            let six_writes = match writes_s {
+                Some(s) => s
+                    .split(',')
+                    .filter(|x| !x.is_empty())
+                    .map(|w| {
+                        let (a, v) = w.split_once('=').unwrap_or((w, "0"));
+                        (
+                            u32::from_str_radix(a.trim().trim_start_matches("0x"), 16)
+                                .expect("addr"),
+                            u32::from_str_radix(v.trim().trim_start_matches("0x"), 16)
+                                .unwrap_or(0),
+                        )
+                    })
+                    .collect::<Vec<(u32, u32)>>(),
+                None => {
+                    falcgen::synth::preset_ss(&family).expect("ss preset exists for tu102|tu11x|ga102|ad102")
+                }
+            };
+            if six_writes.is_empty() || six_writes.len() > falcgen::synth::SIX_MAX_WRITES {
+                eprintln!(
+                    "falcgen synth: --gate six takes 1..={} writes (got {}; shorter chains pad by repeating the last entry - the kmod batching semantic)",
+                    falcgen::synth::SIX_MAX_WRITES,
+                    six_writes.len()
+                );
+                std::process::exit(2);
+            }
+            gate_desc = match family.as_str() {
+                "tu102" => "six tu102 (recipes.c direct-entry grammar - FIELD-FAILED on the TU106 bench attempts 12-14: the small-WPR meta surface needs adaptation the published chain lacks; the stockflow --gate pivot carries 6 writes field-proven 2026-11-30 attempt14 - use that for real work; the six-recipes-ctrl control-word experiment pending)".to_string(),
+                "tu11x" => "six tu11x (recipes.c direct-entry grammar on the TU102 v3 dispatch contract, exit swapped to the TU116 twin 0x7e9a: body 0x10b9 / shuffle 0x1f89 / cleanup 0x1bdc / writer tail 0x10ff all shape-verified on TU116_sec_plain 2026-11-30; the TU116 exit reads its cleanup argument from the planted stack word [sp+8]=3; capacity exactly 6, padded by repeating the last entry; FIELD-UNPROVEN - replay-green on TU116_image_dbg+sec_plain, no TU11x silicon round yet)".to_string(),
+                "ga102" => "six ga102 (recipes.c direct-entry grammar: the stock $r3-form epilogue pop delivers write-1, the writer body re-entered at its canary-save prologue carries A/V in r0/r1, and the writer tail self-delivers the next frame at a 0x18 stride; capacity exactly 6, padded by repeating the last entry; FIELD-PROVEN on GA106 2026-11-30 - canary-pre a=0xc0de00a5 b=0xc0de00a4 = 6/6 delivered, attempt B5; the loader's canary registers are the witness registers 0x1480/0x1484)".to_string(),
+                _ => "six ad102 (AD10x cycle grammar at pitch 0x24: token 0x33FC / V-popper 0x21B2 / form 0x7A02 / writer 0x256F tail 0x25C4, canary 0x5F50; capacity exactly 6; FIELD-PROVEN on AD107 10de:28e0 (G614JV 4060L) 2026-11-30 first shot - SEC2 mailbox0=0x67b00001 = full six-write walk + marker publish + clean exit, and pre-FLR WITNESS 0x1480/0x1484/0x1488 = 0xc0de0103/04/05 = the delivered chain tail; docs/evidence/ad107-28e0/; family-portable: the assets and grammar are the AD102 extraction, the die is AD107)".to_string(),
+            };
+            proven = !matches!(family.as_str(), "tu102" | "tu11x");
+            six_writes
+        }
+        Some("restore") => {
+            if family != "ga102" {
+                eprintln!("falcgen synth: --gate restore is ga102-only (the cold-value table is the 10de:2504 B1 sample - other cards regenerate from their own SAMPLE output)");
+                std::process::exit(2);
+            }
+            if writes_s.is_some() {
+                eprintln!("falcgen synth: --gate restore takes no --writes (the chain is the curated cold-restore preset)");
+                std::process::exit(2);
+            }
+            let restore_writes = falcgen::synth::preset_restore_ga102();
+            proven = false;
+            gate_desc = "restore-ga102 (the maximal-restore chain for the no-FLR handoff: 44 cold-sample restores from the bench card's own B1 SAMPLE - every PL0-readable register except the unlock triad (FEAT_PLM/SS0/SS1) and the dynamic/ro regs - plus the WPR2 teardown tail (HI clear + LO restore-cold, the GA106 cold values) and one 0x1480 chain witness; the fuse-window path is PLM-immune so door state cannot block the restores; FIELD-UNPROVEN - this is the experiment)".to_string();
+            restore_writes
         }
         Some("bar1") => {
             if family != "ad102" {
@@ -123,8 +279,20 @@ fn cmd_synth(args: &[String]) {
             );
             w
         }
+        Some("dive") => {
+            if family != "ad102" {
+                eprintln!("falcgen synth: the dive gate is AD102-only (the -0x57 popper ladder exists only in the AD102 booter census)");
+                std::process::exit(2);
+            }
+            let hops = dive_hops.unwrap_or(457);
+            let land = 0xFF59u32 - 0x23 * (hops as u32 - 1);
+            gate_desc = format!(
+                "dive (zero-write walk-health probe: {hops} ladder hops, final landing {land:#06x}; FIELD-UNPROVEN - replay-green, bench pending; the marker in mailbox 0 with zero PRI writes is the pass readback)"
+            );
+            Vec::new()
+        }
         Some(other) => {
-            eprintln!("falcgen synth: unknown gate '{other}' (ss|bar1)");
+            eprintln!("falcgen synth: unknown gate '{other}' (ss|pivot|pivot-10w|pivot-cycle|bar1|dive)");
             std::process::exit(2);
         }
         None => {
@@ -149,7 +317,11 @@ fn cmd_synth(args: &[String]) {
     // families' verdicts are PLM-flip / readback-only. The bar1 gate
     // defaults to its own marker (0x67b00004, the eight-card artifact).
     let marker = match (marker_arg, family.as_str()) {
-        (Some(m), "ad102") => m,
+        (Some(m), "ad102") if !matches!(gate.as_deref(), Some("six") | Some("dive")) => m,
+        (Some(_), "ad102") => {
+            eprintln!("falcgen synth: --marker does not apply to --gate six/dive (their completion markers are structural: six publishes the stock 0x67b00001, dive is zero-write)");
+            std::process::exit(2);
+        }
         (Some(_), _) => {
             eprintln!("falcgen synth: --marker only applies to ad102 (the only payload with a mailbox marker)");
             std::process::exit(2);
@@ -159,14 +331,23 @@ fn cmd_synth(args: &[String]) {
         (None, _) => 0,
     };
 
-    if writes.is_empty() {
+    if writes.is_empty() && !matches!(gate.as_deref(), Some("pivot") | Some("dive")) {
         eprintln!("falcgen synth: the write chain must not be empty");
         std::process::exit(2);
     }
     let budget = falcgen::synth::write_budget(&family);
-    if writes.len() > budget {
+    if !matches!(
+        gate.as_deref(),
+        Some("pivot")
+            | Some("pivot-10w")
+            | Some("pivot-cycle")
+            | Some("six")
+            | Some("restore")
+            | Some("dive")
+    ) && writes.len() > budget
+    {
         eprintln!(
-            "falcgen synth: {} writes exceed the {family} budget of {budget}\nper-family frame budget (chain frames between chain_base and tail_base / put-list capacity):\n{}\na larger chain needs frame relocation (pivot, cmp50hx stockflow style) — see docs/gate-inventory.md",
+            "falcgen synth: {} writes exceed the {family} budget of {budget}\nper-family frame budget (chain frames between chain_base and tail_base / put-list capacity):\n{}\na larger chain needs frame relocation (the pivot pitch grid, tu102 field-proven to 328) — see docs/gate-inventory.md",
             writes.len(),
             falcgen::synth::budget_table()
         );
@@ -175,6 +356,38 @@ fn cmd_synth(args: &[String]) {
 
     let geo = falcgen::synth::Geometry::tu102();
     let payload = match family.as_str() {
+        "tu102" if gate.as_deref() == Some("pivot-10w") => falcgen::synth::synth_pivot_10w_noclose(),
+        "tu102" if gate.as_deref() == Some("pivot-cycle") => {
+            falcgen::synth::synth_pivot_writes(&writes)
+        }
+        "tu102" if gate.as_deref() == Some("pivot") => {
+            if writes.is_empty() {
+                falcgen::synth::synth_pivot()
+            } else {
+                falcgen::synth::synth_pivot_writes(&writes)
+            }
+        }
+        "ga102" if gate.as_deref() == Some("pivot-cycle") => {
+            falcgen::synth::synth_ga102_pivot(&writes)
+        }
+        "ga102" if gate.as_deref() == Some("restore") => {
+            falcgen::synth::synth_ga102_pivot(&writes)
+        }
+        "ga102" if gate.as_deref() == Some("pivot") => {
+            if writes.is_empty() {
+                falcgen::synth::synth_ga102(&[(0x823804, 0xffff_ffff)])
+            } else if writes.len() <= 2 {
+                falcgen::synth::synth_ga102_writes(&writes)
+            } else {
+                falcgen::synth::synth_ga102_pivot(&writes)
+            }
+        }
+        "tu102" | "tu11x" | "ga102" | "ad102" if gate.as_deref() == Some("six") => {
+            falcgen::synth::synth_six(family.as_str(), &writes)
+        }
+        "ad102" if gate.as_deref() == Some("dive") => {
+            falcgen::synth::synth_ad102_dive(dive_hops.unwrap_or(457))
+        }
         "tu102" => falcgen::synth::synth(&writes, &geo),
         "tu11x" => falcgen::synth::synth(&writes, &falcgen::synth::Geometry::tu11x()),
         "ga102" => falcgen::synth::synth_ga102(&writes),
@@ -246,6 +459,14 @@ fn manifest_text(
         m.push_str(&format!("  marker:  {marker:#x}\n"));
     }
     m.push_str(&format!("  sha256:  {sha}\n"));
+    if family == "tu102" && writes.len() > 10 {
+        let level = if writes.len() <= 328 {
+            "FIELD-PROVEN (attempt10: depth-328 completed, CANARY-PRE a=0xc0de101d = the last cycle value - silicon has no write-count wall; 328 is the geometric bound, the pitch grid must end below the primary window at 0xF910; the INTERP still stalls past ~pitch 30, a known model gap documented in tests/chain_replay.rs)"
+        } else {
+            "UNPROVEN: past the 328-pitch geometric bound - exceeding it needs the secondary-base re-pivot, a separate design step (docs/pivot-research.md)"
+        };
+        m.push_str(&format!("  extension: {} writes on the pitch grid - {level}\n", writes.len().saturating_sub(10)));
+    }
     m.push_str("  preconditions:\n");
     m.push_str("    - cold FEAT PLM write-enable nibble [7:4] must read 8 (0 = professional template: the payload write cannot latch, issue #237)\n");
     match (family, gate_desc.starts_with("bar1")) {
@@ -287,6 +508,11 @@ fn cmd_dis(args: &[String]) {
     let mut crypt = false;
     let mut fuc4 = false;
     let mut all = false;
+    // --from <va> [--count N]: decode sequentially from an exact VA (the
+    // linear sweep from 0 desyncs in regions with embedded data; trace pcs
+    // are the authoritative anchors)
+    let mut from: Option<u64> = None;
+    let mut count = 64usize;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -294,12 +520,31 @@ fn cmd_dis(args: &[String]) {
             "--crypt" => crypt = true,
             "--fuc4" => fuc4 = true,
             "--all-offsets" => all = true,
+            "--from" => from = Some(parse_num(it.next().expect("--from value"))),
+            "--count" => count = parse_num(it.next().expect("--count value")) as usize,
             _ => file = Some(a.clone()),
         }
     }
     let buf = read_file(file.expect("input file"));
     let var = variant(fuc4, crypt);
-    if all {
+    if let Some(va) = from {
+        let mut pos = va;
+        for _ in 0..count {
+            let Some(off) = pos.checked_sub(base) else { break };
+            let off = off as usize;
+            if off >= buf.len() {
+                break;
+            }
+            let insn = decode::decode_one(&buf, off, base, var);
+            if insn.is_unknown() {
+                println!("{:06x} n={} {} [unknown: {}]", insn.pos, insn.oplen, insn.render(),
+                    insn.unknown.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            } else {
+                println!("{:06x} n={} {}", insn.pos, insn.oplen, insn.render());
+            }
+            pos += insn.oplen.max(1) as u64;
+        }
+    } else if all {
         for off in 0..buf.len() {
             let insn = decode::decode_one(&buf, off, base, var);
             println!("{off:06x} {}: {}", insn.oplen, insn.render());
@@ -322,12 +567,14 @@ fn cmd_scan(args: &[String]) {
     let mut crypt = false;
     let mut fuc4 = false;
     let mut check: Vec<u64> = Vec::new();
+    let mut dump: Option<String> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--base" => base = Some(parse_num(it.next().expect("--base value"))),
             "--crypt" => crypt = true,
             "--fuc4" => fuc4 = true,
+            "--dump" => dump = Some(it.next().expect("--dump path").to_string()),
             "--check" => {
                 for s in it.next().expect("--check list").split(',') {
                     check.push(parse_num(s));
@@ -340,6 +587,18 @@ fn cmd_scan(args: &[String]) {
     let base = base.expect("--base required");
     let map: BTreeMap<u64, scan::Candidate> = scan::scan(&buf, base, variant(fuc4, crypt));
     println!("candidates: {}", map.len());
+    if let Some(path) = dump {
+        // Exhaustive census dump (one line per candidate; the mid-entry scan
+        // is by construction every byte offset): va, len, tags, text.
+        use std::io::Write as _;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&path).expect("create dump"));
+        for (va, c) in map.iter() {
+            let tags: Vec<String> = c.tags.iter().map(|t| format!("{t:?}")).collect();
+            let text = c.path.replace(['\n', '\r'], " | ");
+            writeln!(f, "{va:#07x} {} [{}] {}", c.len, tags.join(","), text).expect("write dump");
+        }
+        println!("dumped to {path}");
+    }
     if !check.is_empty() {
         for (va, found) in scan::check_sites(&map, &check) {
             match found {
@@ -350,6 +609,86 @@ fn cmd_scan(args: &[String]) {
     }
     for (va, c) in map.iter().take(40) {
         println!("  {va:#07x} n={} {:?} {}", c.len, c.tags, c.text);
+    }
+}
+
+/// Composite gadget walk (census lcall-truncation closure): re-walk every
+/// byte offset following calls with the interpreter's exact ABI, reporting
+/// the composites that perform a register-indirect I/O write and end in a
+/// frame-slot return, with their net frame cost.
+fn cmd_composite(args: &[String]) {
+    let mut file = None;
+    let mut base = None;
+    let mut crypt = false;
+    let mut fuc4 = false;
+    let mut max_depth = 4usize;
+    let mut dump: Option<String> = None;
+    let mut check: Vec<u64> = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--base" => base = Some(parse_num(it.next().expect("--base value"))),
+            "--crypt" => crypt = true,
+            "--fuc4" => fuc4 = true,
+            "--max-depth" => max_depth = parse_num(it.next().expect("--max-depth value")) as usize,
+            "--dump" => dump = Some(it.next().expect("--dump path").to_string()),
+            "--check" => {
+                for s in it.next().expect("--check list").split(',') {
+                    check.push(parse_num(s));
+                }
+            }
+            _ => file = Some(a.clone()),
+        }
+    }
+    let buf = read_file(file.expect("input file"));
+    let base = base.expect("--base required");
+    let var = variant(fuc4, crypt);
+    println!("composite walk: max-depth {max_depth}");
+    for va in &check {
+        match compo::walk_composite(&buf, base, var, *va, max_depth, 500) {
+            Some(c) => println!(
+                "  check {va:#07x}: end={} cost={} steps={} sp_ops={:?} io={:?}\n    path: {}",
+                c.end, c.cost, c.steps, c.sp_ops, c.io_forms, c.path
+            ),
+            None => println!("  check {va:#07x}: no walk"),
+        }
+    }
+    let mut results: Vec<compo::Composite> = Vec::new();
+    for off in 0..buf.len() {
+        let entry = base + off as u64;
+        if let Some(c) = compo::walk_composite(&buf, base, var, entry, max_depth, 500) {
+            if !c.io_forms.is_empty() && c.end == "ret-frame" {
+                results.push(c);
+            }
+        }
+    }
+    results.sort_by_key(|c| (c.cost, c.entry_va));
+    println!(
+        "io-write ret-frame composites: {} (of {} offsets)",
+        results.len(),
+        buf.len()
+    );
+    let mut buckets: BTreeMap<i64, usize> = BTreeMap::new();
+    for c in &results {
+        *buckets.entry(c.cost).or_default() += 1;
+    }
+    for (cost, n) in &buckets {
+        println!("  cost {cost:>5}: {n} composites");
+    }
+    if let Some(path) = dump {
+        use std::io::Write as _;
+        let mut f = std::io::BufWriter::new(std::fs::File::create(&path).expect("create dump"));
+        for c in &results {
+            let io = c.io_forms.join(" ; ");
+            let ops: Vec<String> = c.sp_ops.iter().map(|k| format!("{k:#x}")).collect();
+            writeln!(
+                f,
+                "{:#07x} cost={} steps={} sp_ops=[{}] io=[{}] {} | {}",
+                c.entry_va, c.cost, c.steps, ops.join(","), io, c.path, c.end
+            )
+            .expect("write dump");
+        }
+        println!("dumped to {path}");
     }
 }
 
@@ -416,8 +755,16 @@ fn cmd_run(args: &[String]) {
     let mut steps = 20_000_000u64;
     let mut sig_len = 0x10u32;
     let mut sig_hex = String::new();
+    let mut sig_file: Option<String> = None;
     let mut brk: Option<u32> = None;
     let mut no_stop_after_dma = false;
+    // chain-replay overrides: start mid-flow with a preloaded DMEM (the
+    // CMP50-grammar derivation drives these - run the payload's walk
+    // directly instead of the booter's own flow)
+    let mut dmem_file: Option<String> = None;
+    let mut dmem_at = 0x600u32;
+    let mut start_pc: Option<u32> = None;
+    let mut start_sp: Option<u32> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -426,8 +773,13 @@ fn cmd_run(args: &[String]) {
             "--steps" => steps = parse_num(it.next().expect("--steps value")),
             "--sig-len" => sig_len = parse_num(it.next().expect("--sig-len value")) as u32,
             "--sig-hex" => sig_hex = it.next().expect("--sig-hex value").to_string(),
+            "--sig-file" => sig_file = Some(it.next().expect("--sig-file value").to_string()),
             "--break" => brk = Some(parse_num(it.next().expect("--break value")) as u32),
             "--no-stop-after-dma" => no_stop_after_dma = true,
+            "--dmem-file" => dmem_file = Some(it.next().expect("--dmem-file value").to_string()),
+            "--dmem-at" => dmem_at = parse_num(it.next().expect("--dmem-at value")) as u32,
+            "--start-pc" => start_pc = Some(parse_num(it.next().expect("--start-pc value")) as u32),
+            "--start-sp" => start_sp = Some(parse_num(it.next().expect("--start-sp value")) as u32),
             _ => file = Some(a.clone()),
         }
     }
@@ -437,8 +789,39 @@ fn cmd_run(args: &[String]) {
     ip.trace = trace;
     ip.break_pc = brk;
     ip.stop_after_dma = !no_stop_after_dma;
+    if let Some(path) = &dmem_file {
+        let bytes = read_file(path.clone());
+        let at = dmem_at as usize;
+        assert!(at + bytes.len() <= ip.dmem.len(), "dmem-file overruns DMEM");
+        ip.dmem[at..at + bytes.len()].copy_from_slice(&bytes);
+        if let Some(pc) = start_pc {
+            ip.pc = pc;
+        }
+        if let Some(sp) = start_sp {
+            ip.sp = sp;
+        }
+        // the seed/meta flow did not run - no host_buffers, no meta
+        ip.run(&buf, base);
+        let writes = ip.io_writes.len();
+        println!(
+            "chain replay: halted={} reason={} steps={} io_writes={} xdma_dropped={:#x}",
+            ip.halted, ip.exit_reason, ip.steps, writes, ip.xdma_dropped
+        );
+        for (a, v) in &ip.io_writes {
+            println!("  io[{a:#010x}] = {v:#010x}");
+        }
+        return;
+    }
+    ip.max_steps = steps;
+    ip.trace = trace;
+    ip.break_pc = brk;
+    ip.stop_after_dma = !no_stop_after_dma;
     ip.seed_meta_sig_len(sig_len);
-    if !sig_hex.is_empty() {
+    if let Some(path) = sig_file {
+        // payload from file (64000-byte payloads exceed the command-line
+        // limit; the file is a synth --out product or hand-crafted probe)
+        ip.host_buffers.push(read_file(path));
+    } else if !sig_hex.is_empty() {
         let bytes: Vec<u8> = (0..sig_hex.len() / 2)
             .map(|i| u8::from_str_radix(&sig_hex[i * 2..i * 2 + 2], 16).unwrap())
             .collect();
@@ -447,7 +830,10 @@ fn cmd_run(args: &[String]) {
         ip.host_buffers.push(vec![0xaau8; 0x1000]);
     }
     ip.run(&buf, base);
-    println!("halted={} reason={} steps={} last_dma_sp={:?}", ip.halted, ip.exit_reason, ip.steps, ip.last_dma_sp);
+    println!(
+        "halted={} reason={} steps={} last_dma_sp={:?} xdma_dropped={:#x}",
+        ip.halted, ip.exit_reason, ip.steps, ip.last_dma_sp, ip.xdma_dropped
+    );
     println!("dma copies: {:?}", ip.dma_copies.iter().map(|d| (d.dst, d.len)).collect::<Vec<_>>());
     if let Some(sp) = ip.last_dma_sp {
         println!("stack dump (sp={sp:#x}):");

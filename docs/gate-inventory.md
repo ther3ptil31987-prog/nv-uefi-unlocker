@@ -66,11 +66,56 @@ booter 自己的指令（ROP 只是重排调用序）。
   | ga102 | **1 写** | 19 词 put-list 模板容量 |
   | ad102 | **4 写** | 25 词 put-list 模板容量（bar1-64g 现役即 4 写） |
 
+  **这些是走链饱和的物理界，不是模板人为容量**（2026-11-30 复核，synth 几何 +
+  interp 实证活帧链）：sp 线性 ret-chain 从活帧到 park 的每个槽位都已被占用或
+  有必需角色（canary/mutex/marker/返回址），fill 词落进走链 = 自循环挂死。逐族
+  判定：① Turing n 条写恰需 n 个 0x18 链帧槽（n−1 操作数帧 + 1 exit 帧），窗口
+  恰容 2；② GA102 写块 4 槽（v/g/a/g @FF48/FF50/FF60/FF68），到级联（FF74 起）
+  之间只有 pop-through 数据槽、没有新 gadget 槽可插——插入第二条写需要改变 sp
+  前进量的新 gadget；③ AD102 走链 FF48..FFFC 46 槽饱和，块间空隙各仅 2 槽且同为
+  pop-through，5 槽写块无处安放。
+  **升级路径全部是 gadget 形状问题，scan 一次定谳**（扫描器 mid-entry 全覆盖 +
+  `MmioWrite` tag 已具备）：更紧帧形写 gadget（Turing 0x18→0x10 → 3 写、→0xC →
+  4 写）；写+teardown 复合 gadget（exit 帧双用 → Turing 3 写）；单 gadget
+  pop-pop-write（GA102 的 3 槽数据 run 恰容 3 词块 → 2 写）。现役四 gadget 族
+  （0x10B9/0x7C43、0xD44/0x1FCE、0x21B2/0x33FC/0x256F/0x7A02）即 TU102 明文普查
+  结果。
+
+  **穷举普查已跑（2026-11-30，五 die 明文 × 全字节偏移 mid-entry，`scan --dump`
+  全路径落盘，25–27k 候选/die）**：判据=「pop/帧操作数来源 → 寄存器间址 I/O 写
+  → pop-return」的帧 gadget 契约。**可见面上零命中**——五 die 共 1546 个
+  MmioWrite 现场写候选（AD102 418 / GA102 296 / TU102 253 / TU116 284 /
+  GA100 299），其中 ret 终结的 109 个全部在 AD102，且无一从栈帧取操作数
+  （prov 全空=可见路径无 `ld D[$sp+..]`/mpop 族）；**pop 族与可见 I/O 写共现
+  = 0**。最干净的 ret 叶子 = AD102 `0x1192: iowrs I[$r9] $r15; ret`（2 条），
+  但 census 无任何调用者向其馈送寄存器——用它组链需要额外的 pop→reg 装载
+  gadget，复合成本 ≈ 现役 6 词块，无净赢。TU102/TU116/GA102/GA100 的 I/O 写
+  全部藏在 lcall/lbra 之后（ret 终结写叶子 = 0），Turing 0x18 帧契约与 GA
+  单写模板在可见面上无替代。**残余盲区已闭合（2026-11-30 `falcgen composite`）**：
+  按 interp 精确调用 ABI（lcall push / ret pop / mpopaddret imm+帧槽直读）
+  跟随调用、逐偏移核算净帧成本——五 die **变量操作数写复合 = 0**；唯一
+  ret-frame 命中 = AD102 服务邮箱门铃族（cost=8，固定立即数
+  0xd400/0x100000/0x80000，27 个为同一序列 mid-entry 重叠解码），无法携带
+  解锁写。真实写 gadget 全部 **canary 守护**（0x6140/0x5f50 比对）——静态
+  路径在墙前终止，墙后只有 interp 动态执行可判（payload 均匀 canary 让比对
+  通过，即 stock 链的用法）。预算结论维持 **TU 2 / GA102 1 / AD102 4**；
+  提升只剩 pivot 重排与 FLR 间隔多发两条研究档。明文再生 + census 方法：
+  解密明文由 pinned 610.43.03 bindata + 公开 debug key（钥匙链 §2/§7 公式，
+  KAT 双对自验）离线再生，全流程零实机接触。
+
 - **主机侧补写不占预算**：FEAT PLM 开后的 SS0/SS1 写、XP3G 开后的 7 项策略写都由
   主机/EFI 完成——"一包载荷砸门数"与"端到端解锁门数"是两个口径。
-- **突破路径两条，均为研究档（未实现）**：
-  1. **pivot 重排**：cmp50hx stockflow 式，帧挪 0xBB00 区 + stack-safe pivot——另一套
-     ROP 结构，逐 gadget 重审计（宪法 §9.1），数周级。
+- **突破路径两条**：
+  1. **pivot 重排**：~~实机证伪关闭~~ → **判决反转：实机验证开启（2026-11-30，6 发，[pivot-research.md](pivot-research.md) §5 + evidence/tu106-1f07/pivot-attempts/）**：
+     attempt5（CMP50 stockflow 架构逐字复刻，byte 0c65b775）**UNLOCK**——
+     pivot（pop-7 载 r6=0xC100 → mid-entry 0x64EC mov \$sp \$r6）+ 次级栈
+     0xC100 全链实机成立，容量 **~360 写/包**（0x2C/写，stock 2 写的 180 倍）。
+     三发失败的真根因 = **0xC000 硬件栈下溢边界**（CMP50 注记）：落点
+     0xBE8C/0xBEA4 违界 → 硬件陷阱；~~"mid-entry 不迁移"~~撤销（0x64EC
+     本身 mid-entry 实机执行正确）；~~"canonical 边界约束"~~降级为相关性。
+     mpopaddret 大 imm 单 gadget 路径：census 候选落点全在界下 → 该子类
+     关闭；双 gadget 组合（CMP50）为实证路径。relock 尾 = 驱动接受度解。
+     synth --gate cmp50 金标级生成器已入库（0c65b775）。
   2. **FLR 间隔多发**：门开在 AON 岛、FLR 打不回去（OQ#13 实测），FLR 又清 WPR2/
      复位冷态（bar1 报告）——原理上"一发一扇门、FLR、再发"可绕开单包预算。但
      **AD102 双发第二发超时有实测反例**（bar1 报告："早期重复 Booter 方案在第二次
@@ -212,22 +257,32 @@ override_en 抑制 cap 广告）保持。evidence：docs/evidence/tu106-pstraps-
    AD/GA100 明文在库）——这是"不是工程缺口"的硬边界。
 6. **熔丝总开关**：OPT_FEATURE_FUSES_OVERRIDE_DISABLE（0x8203f0）=0 是解锁域存在
    前提（GB20x 亦为 0=未关，唯一墙是特权级）。
-7. **OS 侧接受度（2026-11-23 更新，实验进行中）**：驱动模式×交棒形态矩阵
-   （TU10x=TU106 台架+TU102 实机；TU11x 每格 n=1，结论按实验阶段处理）——
-   开门×GSP：活/解锁保留（keep-open bench + #12/#103/#125/#240），TU11x 未测=
-   **当前先验最高格**；回锁×GSP：活/SS 完好时保留（#99 家族），TU11x Code 43
-   （#280，TU116 21c4）；开门×legacy：Code 43（TU106 台架两载具代一致），TU11x
-   同形（#286，TU117 1f83：启用驱动→Code 43、开机绑定→疑似 TDR 挂死，
-   621.24/617.42 双代同果）；回锁门关×legacy：TDR 风暴洗回厂（TU106 台架），
-   TU11x 疑似同域待确认。→ **GSP 模式对开门/回锁两种交棒都接受（TU10x 全部
-   存活记录在 GSP 侧），拒绝是 legacy 驱动专属行为**；#286 关键观察=Code 43 后
-   解锁态不丢（legacy init 早期拒绝继续而非洗状态，工作假设）；
-   `EnableGpuFirmware=1` = Turing 全族 GSP 硬前置。零写负控：TU117 replay 死
-   签名域（`mailbox0=0x0b`）不可作负控——用 agitate-only（#286 已用对）。
-   谱系：#246（open 形拒）→ #280（relock 形也拒 → 形态无关）→ sticky 位勘误
-   （relock 写值本就是 `0xffffff8f`，0xef 为写后读回=硅 sticky，PLM 位非写值
-   可控轴，"全厂回锁 knob"提案撤销）→ #286（legacy 格两 die 同形填充）。
-   GA10x = PLM-flip verdict；Ada = marker/HALT。manifest 按 family 打印对应提示。
+7. **OS 侧接受度（2026-11-30 修订：WPR 几何=第三轴，实测定谳）**：驱动模式×
+   交棒形态矩阵（TU10x=TU106 台架+TU102 实机；TU11x 每格 n=1，结论按实验阶段
+   处理）——开门×GSP：活/解锁保留（keep-open bench + #12/#103/#125/#240 +
+   attempt7 小 WPR），TU11x 未测=**当前先验最高格**；回锁×GSP：活/SS 完好时
+   保留（#99 家族），TU11x Code 43（#280，TU116 21c4）；开门×legacy：**大
+   WPR=Code 43（TU106 台架两载具代一致）/ 小 WPR=接受（attempt8，2026-11-30：
+   TU106 2070，legacy 621.01，`GSP Firmware=N/A`，不关门终态跨 init 存活 +
+   FP16 57.48 TFLOPS 端到端）**；TU11x 同形于大 WPR（#286，TU117 1f83：
+   启用驱动→Code 43、开机绑定→疑似 TDR 挂死，621.24/617.42 双代同果）；
+   回锁门关×legacy：大 WPR=TDR 风暴洗回厂（TU106 台架）/ 小 WPR=Cyridd 40HX
+   接受形（回锁）；TU11x 疑似同域待确认。→ **legacy 拒绝不是 Turing 固有
+   属性，是大 WPR 几何下的经验现象**（[turing-cpu-rm-gsp-off](turing-cpu-rm-gsp-off-2026-11-30.md)
+   §9 实测定谳；small-WPR 已落 loader 的 Turing 默认）；#286 关键观察=Code 43
+   后解锁态不丢（legacy init 早期拒绝继续而非洗状态，工作假设）。零写负控：
+   TU117 replay 死签名域（`mailbox0=0x0b`）不可作负控——用 agitate-only
+   （#286 已用对）。谱系：#246（open 形拒）→ #280（relock 形也拒 → 形态
+   无关）→ sticky 位勘误（relock 写值本就是 `0xffffff8f`，0xef 为写后读回=
+   硅 sticky，PLM 位非写值可控轴，"全厂回锁 knob"提案撤销）→ #286（legacy 格
+   两 die 同形填充）→ **attempt7/8（几何轴反转定谳 + "relock 尾=唯一已证
+   Turing 交棒形"收窄为 TU11x/GSP-RM 专属）**。**派生推论（owner，
+   2026-11-30，待判别）**：专业卡跨代门变化 + 几何反转共同指向"驱动拒绝的
+   形态很可能从来与门无关——任何单纯门形态都不会导致驱动拒绝"；判别载荷 =
+   13 写门砸链 `v67-tu10x-cmp50-doors13.bin`（d9359dce，实证 10 写 + GFW
+   0x118128 / FUSEWDATA 0x210f4 / XVE_B 0x88ab4 ←0xffffffff，interp 链回放
+   全绿），实机一轮定谳。GA10x = PLM-flip verdict；Ada = marker/HALT。
+   manifest 按 family 打印对应提示。
 8. **逐芯片几何**：booter 尺寸/gadget 地址/签名段名逐族不同——跨族移植=重抽取重审计
    （宪法 §9.1）；falcgen 把"新 die 边际成本"降到一把 debug key + 一条命令，但
    **不降低审计义务**。

@@ -83,6 +83,7 @@ maker 不带参数运行时自动识别制盘机上的 NVIDIA 显卡代际，只
 | `chain-target.txt` | 第一个非空、非 `#` 行指定优先 EFI 路径，逐卷查找；找不到时记录日志并回退默认顺序。**固件 BootOrder 里有跨盘残留引导项时先看这条**：默认解析会按 BootOrder 取到别的盘上的旧 loader（[#204](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/204) 实例是另一块盘的 `\EFI\ubuntu\shimx64.efi`，事务全绿但链到 Linux），首行写 `\EFI\Microsoft\Boot\bootmgfw.efi` 即可钉死本机链载目标。制盘菜单可代写（Windows / Ubuntu / systemd-boot / 发行版 GRUB 与 shim / 自定义路径，默认不钉） |
 | `tx-preload.txt` | 启用预驱动预载链回（P2-7，TOTORONG 工艺）：事务前 LoadImage OS loader，交棒尾 PE 探针通过后直接 StartImage。**默认自 2026-11-09 起不预载**，走事务后固件 BootOrder 解析的旧链载路径——[#198](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/198) 九格矩阵：预载+脏卡与每一轮交棒后 logo 硬挂死逐一对应，而预载+干净卡（readonly）与无预载+脏卡（v2.1.5 run-10，无此特性）都活，默认回到久经田野的基线；预载原有的"FLR 后分配面退化时链载失败"鲁棒性动机已由固件 BootOrder 解析链（#128/#142）覆盖。需复现旧行为做 A/B 时加此标记；旧 `\tx-no-preload.txt` 退役，存在不再有任何效果 |
 | `tx-no-reconnect.txt` / tx.ini `reconnect = off` | 跳过目标 GPU 的重连（native-GOP 重建），暗交棒——Windows Boot Manager 自建控制台。适用于事务后重建阶段挂死/复位（[#52](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/52)/[#35](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/35)/[#61](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/61) 家族）。**默认 on，但 rebar 臂激活时自动默认 off**（rebar 对写+任何 GOP 重连=已证 Code 12 族，pci 在新扩 BAR 上重平衡；显式 `reconnect = on` 可覆盖）。旧 legacy 递归重连路径及其 marker 三件套（`tx-reconnect-legacy.txt`、`tx-reconnect-nonrecursive.txt`、`no-reconnect.txt`）已于 2026-11-25 整体退役 |
+| `tx-no-flr.txt` | 跳过交棒前的事务内 FLR（#242 载具）。**三系语义定谳（2026-12-01）**：20 系**必须不 FLR**——Turing FEAT PLM 不活过 FLR（FLR 后回锁 0xffffff8f），loader 对 Turing 无条件跳过 FLR，此 marker 在 20 系盘上无效果也无需放；30 系**必须 FLR**——B7 定谳 no-FLR 架构性不可达（已发射的 heavy-secure SEC2 只能被 FLR 或断电停止），ga10x 上此 marker 仅取证/消融用，交棒会失败；40 系**均可**——不 FLR 时 Windows 驱动 init 会自行 FLR 该 function 把卡救回（[#99](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/99) field record：AON 解锁活过那次驱动发起的 FLR），loader 同时做宿主侧 falcon 清理合成 FLR 的清场效果（WPR2/GFW 留活是刻意的，NO-FLR 行记录该形状） |
 | `i_know_what_i_am_doing.txt` | N 秒倒计时后自动运行，任意键中止；首行数字（0–30）可覆盖秒数，缺省 5。**0 = 不等待**：只读预备（枚举/选卡/资产预读进内存）一完成立即 PROCEED，中止窗=预备窗本身（预备期间按键仍中止）；自 v2.1.12-rc1 起 0 合法（此前钳到 1）。armed 路径在倒计时窗口内完成只读预备，自动运行从内存起跑 |
 | `tx-flush-lines.txt` | 首行数字（0–4096）覆盖日志计数 flush 频率（缺省 16 行/次；0=仅阶段标记行 flush）。调大减少 USB 偶发慢写停顿（2026-11-01 TU106 实测 4 次 ~1.2s 停顿全与 flush 对齐），代价是挂死时丢更多日志尾巴；阶段标记行始终 flush |
 | `tx-quiet.txt` | 安静模式（issue #38）：console 只显示裁决行（banner/确认/每卡目标与结果/HANDOFF/FINAL/CHAIN），`loader.log` 仍逐行全量记录；log 文件打不开时自动回退全量 console。慢 iGPU（~1 行/秒刷新）机器上把分钟级回显压到秒级；与 `i_know_what_i_am_doing.txt` 组合即全自动无人值守快速跑。事务期间画面停在最后一行属正常，不是卡死 |
@@ -97,7 +98,7 @@ maker 不带参数运行时自动识别制盘机上的 NVIDIA 显卡代际，只
 | `tx-ultrafast.txt`（tx 构建） | **速度档**（已验证机器用）：跳过全部纯诊断性质的事前/事后探测——M1 冷态采样、GOP 探测、AUTH-SCAN、ROOT-DIR 转储、opener/拓扑诊断、载荷后 FEAT sweep、HANDOFF-PCI / HANDOFF-VGA-FINAL 转储、POST-GOP 探针、CHAIN-MEMMAP——并折叠 quiet + **仅事务锚点 flush**（比阶段标记集紧得多：~80 次/轮 → ~15 次/轮；挂死时锚点之间的日志盲区更大，显式 `tx-flush-lines.txt` 仍优先）。**裁决链读回一个不少**：selector 写读回、WPR2/POST-BOOT 判定、booter 载入审计照跑——读回是唯一成功判据。**复位金丝雀不省**（写读回毫秒级、复位取证价值高；自 2026-11-09 起 ultrafast 照跑，`HANDOFF-OUT` 显示真实判定；确要跳过用 `tx-no-canary.txt`）。被跳过的阶段在日志里各留一行 `ultrafast - skipped`。只建议在已多轮验证的机器上使用（制盘菜单可代写，默认 N） |
 | `tx-no-log.txt`（tx 构建） | 不开 `\loader.log`（全程仅 console 输出；quiet 因"console 是唯一记录"守卫结构性失效，console 保持完整）。挂死即零取证，只建议与 armed、已多轮验证的机器同用 |
 | `tx-no-console.txt`（tx 构建） | 完全不回显（慢速 GOP 文本输出的回显成本归零，issue #38 的分钟级回显形态直接消失）。确认提示不可见——**必须与 armed 同用**（键盘语义不变：armed 倒计时内任意键仍中止）；与 `tx-no-log.txt` 同置即全程零输出的完全静默跑，挂死时屏与盘两处都无证据 |
-| staging 自动重试（**默认行为**，v2.1.12-rc1 起） | **booter 侧 STAGING-FALLBACK**：Turing 的 HIGH 默认下若 booter `0x89` 且宿主 meta magic 完好（=写侧落盘、读侧未送达，[#74](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/74)/[#156](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/156)/[#191](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/191) 类），自动单次低位重试——无 FLR、单发无循环；`0x91`（[#16](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/16) 反向 sub-4GB 读锁类）与宿主 magic 损坏不触发，回退也失败则走原失败路径并提示查 VT-d。带要求按机器双向分化，判例表见[兼容矩阵](compatibility.md)。**FWSEC 侧同形自动回退（FWSEC-FALLBACK，2026-11-22）**：主链 FWSEC 点火死于 A 类指纹（WPR2-never + 空窗残影 `0x1ffffe00/0` + `CPUCTL=0` + EXCI 低 16 位 `0x3ff`——GSP Falcon FBIF→sysmem 孔径失效，[#89](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/89)/[#275](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/275) 双机）时，免 marker 单次函数级 FLR + BME 重臂 + VRAM staging 重点火；重试再死走原失败路径。健康台架无法真机复现该孔径失效——触发器真机验证依赖两台无 marker 复测（sim t41–t43 覆盖门控逻辑）。staging 手动 marker 三件套（`tx-low-staging.txt`/`tx-fwsec-high-staging.txt`/`tx-fwsec-vram-staging.txt`）已于 2026-11-25 全部退役（零探测，盘上惰性）——自动梯覆盖其全部失败类；VRAM 预设的唯一收益（省一次失败尝试 + 一次函数级 FLR）发生在 GOP 已断、屏幕已黑的窗口内，操作者无感知 |
+| staging 自动重试（**默认行为**，v2.1.12-rc1 起） | **booter 侧 STAGING-FALLBACK**：Turing 的 HIGH 默认下若 booter `0x89` 且宿主 meta magic 完好（=写侧落盘、读侧未送达，[#74](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/74)/[#156](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/156)/[#191](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/191) 类），自动单次重试——**函数级 FLR + FWSEC 重点火 + LOW 带重暂存**（单发无循环；2026-12-01 勘误：本行旧稿"无 FLR"是 rc1 时代朴素同轮重试的描述，该载具已被 1e93 现场证伪——首轮 booter 跑完后引擎复位交不还 FBIF 写面，确定性 EIO——rc2 起正确载具必须先 FLR 冷引擎再 FWSEC 重点火，触发点上 PLM 从未开、零 payload 写，FLR 无状态可毁）；`0x91`（[#16](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/16) 反向 sub-4GB 读锁类）与宿主 magic 损坏不触发，回退也失败则走原失败路径并提示查 VT-d。带要求按机器双向分化，判例表见[兼容矩阵](compatibility.md)。**FWSEC 侧同形自动回退（FWSEC-FALLBACK，2026-11-22）**：主链 FWSEC 点火死于 A 类指纹（WPR2-never + 空窗残影 `0x1ffffe00/0` + `CPUCTL=0` + EXCI 低 16 位 `0x3ff`——GSP Falcon FBIF→sysmem 孔径失效，[#89](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/89)/[#275](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/275) 双机）时，免 marker 单次函数级 FLR + BME 重臂 + VRAM staging 重点火；重试再死走原失败路径。健康台架无法真机复现该孔径失效——触发器真机验证依赖两台无 marker 复测（sim t41–t43 覆盖门控逻辑）。staging 手动 marker 三件套（`tx-low-staging.txt`/`tx-fwsec-high-staging.txt`/`tx-fwsec-vram-staging.txt`）已于 2026-11-25 全部退役（零探测，盘上惰性）——自动梯覆盖其全部失败类；VRAM 预设的唯一收益（省一次失败尝试 + 一次函数级 FLR）发生在 GOP 已断、屏幕已黑的窗口内，操作者无感知 |
 | `tx-acpi-dump.txt` | 只读：把固件 DSDT 与全部 SSDT 连同关键词索引落到卷根 `\acpi\`（离线 `iasl -d` 反编译；回答"谁在管这张卡的电"）。确认键之前执行，没有 N 卡也生效 |
 | `tx-exit-fw.txt` | **退出阀**（[PR #209](https://github.com/physicsdolphin/nv-uefi-unlocker/pull/209)，issue #208 A 线）：跳过链式 `bootmgfw`，事务完成后直接交回固件引导管理器、由固件按 BootOrder 原生引导 Windows。适用于链载 `bootmgfw` 报 `\BCD` 0xc0000034 的机器（MSI GP66 11UG/AMI 实证：路径/卷/映像字节全精确仍死=bootmgfw 内部启动上下文差异，只能让固件自己拉）。**前提**：固件持久 BootOrder 里 Windows Boot Manager 须排在 U 盘之前，否则循环回 U 盘；一次性启动菜单进入则正常落穿。中止路径（30 秒超时/按错键）同样过此检查，marker 存在时中止也交回固件——链路坏掉的机器上这反而是更好行为（链载会落到 Recovery 屏）。marker 同置时事务前预载自动跳过 |
 | `tx-revive-dead-slot.txt`（tx 构建） | **死槽复活阶梯**（[#276](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/276)，现场验证 2026-11-23）：对枚举读 vendor 0xffff 的死槽执行——ROM 身份门（固件缓存影子的 PCIR 读 vendor/device，只对 N 卡执行并打印死槽身份；无 ROM 的设备一律 decline）→ 杠杆阶梯 PMCSR→D0 / 清 Link Disable / **总线号恢复**（重编号族）/ **Secondary Bus Reset**（每级读回验证，复活只认 vendor 读回）。死槽自有 console GOP 在任何复位前自动断联（GOP 绑定态 SBR=黑屏卡死，台架实证）。复活后从固件簿记（GetBarAttributes）恢复 BAR，**复活槽保留候选表、同 boot 交易**。无 ROM 的死槽（桥类）会被身份门 decline |
@@ -149,7 +150,9 @@ U盘根\
 
 ## Turing 为什么要先启用 GSP？
 
-Turing 的 Windows 驱动需要 GSP-RM 模式才能正常接管解锁状态。legacy 初始化可能导致 TDR / Code 43。管理员 PowerShell 中执行与安装方式对应的一条命令：
+**2026-11-30 更新（rc11 起）**：GSP 前置已随 small-WPR 默认化**降级为推荐项而非硬前置**——WPR 几何改为 Cyridd 40HX 小堆配方（960 KiB heap）后，TU106 台架上 **legacy（`EnableGpuFirmware=0`，`GSP Firmware: N/A`）与 GSP-ON 两种驱动栈都一次接受了解锁终态**（不关门链 + small-WPR，attempt7/8：无 Code 43/TDR，FEAT 门开终态跨 legacy init 存活，FP16 GEMM 57.5 TFLOPS 满速带端到端）。此前"legacy 初始化 TDR/Code 43"的实测矩阵全部产生于大 WPR 几何——拒绝是**大堆放置**的经验现象，与门形态无关。保留项：40HX/CMP 无显示口，legacy 在显示卡上的显示初始化路径仍需逐机确认；`EnableGpuFirmware=1` 仍是经过最多实机验证的默认路径，回归对照用 `\tx-big-wpr.txt`（或 tx.ini `wpr = big`）恢复 driver-exact 大堆。
+
+GSP-ON 路径（推荐，验证面最宽）——管理员 PowerShell：
 
 ```powershell
 .\enable-turing-unlock.ps1
@@ -178,7 +181,7 @@ Turing 的 `gsp_boot_tu10x.bin` 是 proven GspRmBoot 归档的前 `0x6000` 字�
 
 **混合输出"无收益"族的机理与实证绕法（#171→[#224](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/224)，2026-11-10）**：神舟 TX9 3070M（`249d`，混合输出/非独显直连）曾"进系统无解锁、算力无提升"（[#171](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/171)，已关）。**机理**：混合模式下进系统后厂商电源管理把 dGPU 置入 ACPI D3（甲族 AON 复位/断电路径），易失的解锁态随之被抹——另有独立用户同形印证（"混合模式把解锁状态抹了，改独显直连就好了"，B 站评论，弱证据仅作旁证）。**实证绕法 = HDMI 欺诈器（dummy plug）+ 系统内"复制显示器"模式**：让平台把 dGPU 当作"有显示活动"从而不停电；该法由报告者在维护者的 D3 诊断下自行猜想并本机验证成功（armed 全链绿 + ssdiag `UNLOCKED (override values live)`）。**硬前提：至少一个视频口原生从独显出线**——全部视频口都从 iGPU 出线的机器用不了这招，只能改独显直连（BIOS/MUX 有该项时）；两样都没有则此路不通。欺诈器本身是一次性小开销（十几元档，通用配件），对混合本用户完全可行。该记录无性能 A/B 与睡眠持久性数据；另注：3070M（Ampere）无需 Turing 的 GSP 注册表前置，开了也无害。**固件侧替代（2026-11-16 起实证）**：固件（含隐藏项）提供 ACPI D3 开关的机器，直接全局关闭即可从根上去掉这条断电路径——G614JV 实测解锁 100% 保留（[丢锁一节实例记录](#relock-acpid3)）；零独显直出、欺诈器用不上的机器优先找这个开关。
 
-**笔记本内屏与亮度（DDC-CI）**：部分笔记本上，旧版固件重连会在解锁后把内屏链路留在未训练状态——背光直接黑、DDC-CI 亮度控制失灵（一台拯救者 R7000 2024 实证；旧路径首次尝试即复现，v2.1.10 在同一台机上修复）。v2.1.10 起默认的 native-GOP 重建会重新 `StartImage` 本卡原厂 GOP 驱动，进系统前重跑一次链路训练，自动消除该故障。致病的旧 legacy 重连路径（`tx-reconnect-legacy.txt`）已于 2026-11-25 退役，此类机器上复现该症状请改用 `reconnect = off` 暗交棒。
+**笔记本内屏与亮度（DDC-CI）**：部分笔记本上，旧版固件重连会在解锁后把内屏链路留在未训练状态——背光直接黑、DDC-CI 亮度控制失灵（一台拯救者 R7000 2024 实证；旧路径首次尝试即复现，v2.1.10 在同一台机上修复）。v2.1.10 起默认的 native-GOP 重建会重新 `StartImage` 本卡原厂 GOP 驱动，进系统前重跑一次链路训练，自动消除该故障。致病的旧 legacy 重连路径（`tx-reconnect-legacy.txt`）已于 2026-11-25 退役。**2026-11-30 增补（G614JV + 4060 Laptop，MUX 直连）**：暗交棒（reconnect=off / 未臂重建）实测把本类翻成另一形态——亮度锁死 100%（屏可用、滑条无效，DDC-CI 同通道失灵）——即 legacy 重连=背光黑（0%）、暗交棒=亮度锁死（100%）、native-GOP 重建=全清，全清路径仍只有重建一条（重建臂在该机的 A/B 待补打）。详见 docs/evidence/ad107-28e0/brightness-gop-skip-OBSERVATION.md。
 
 TU106 + GSP 模式有休眠恢复后成功交棒的实测，但这不能代替其他机器的系统侧检查。详见 [系统内验证](#ssdiag)。
 
@@ -252,6 +255,25 @@ sudo update-initramfs -u
 **证据等级**：上表是一台桌面机（TB4 坞、驱动与场景见 #54）的结果，规则与其中的功耗判据一致；不同架构（如 Turing）的"满速"基准不同（`READOUT` 语义见 [读回判定](#ssdiag)），不要把这里的倍率直接套到别的卡上。
 
 **一个可复算的分解（[#281](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/281)，2026-11-22）**：ComfyUI SDXL+LoRA 同机同种子，把四个工作负载的端到端比值代回 `r = 1/[(1−f)+f/1.86]`，解出**计算占比 44.6%（img2img 976×1248）/49.1%/52.3%/80.8%（txt2img+hires）**，以及**每图固定开销 12.8–15.3 s**（VAE、文本编码、搬运，基本与分辨率无关）。这解释了轻负载为何封顶 ~1.2–1.3×、重负载才接近 GEMM 上限；同批 9 对图像逐像素相同（max\|d\|=0）说明只改速度不改结果。**16 GB 主机的 offload 陷阱**也一并记下：ComfyUI 动态显存默认把模型放系统内存，内存紧张时每个提示重读 ~5 GB——340/750/793 s 单图（采样本身仍只有 40–52 s，750 s 一例卡在 VAE decode 11 分钟），强制 `--highvram` 回到稳定 46 s。这是最容易误判"解锁没生效"的形状。
+
+<a id="quant"></a>
+
+### 量化 LLM / 视觉模型推理几乎不涨？（Q4_K_M、llama.cpp）
+
+正常，不是解锁没生效。解锁只还原「张量核 × FP32 累加」这一条 GEMM 路径（FP16/BF16/TF32·acc 出厂半速 → 全速）；量化推理常走的 int8 数据通路（dp4a / MMQ / IMMA）出厂就是全速，不在门内。
+
+[#301](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/301) 是一个完整样本：RTX 3060 Laptop 12 GB（GA106M，`10de:2520`）跑 Qwen3-VL-4B-Instruct `Q4_K_M` + llama.cpp，3 路并发、8K/槽；解锁前后各 6 小时图库队列，图片吞吐 +1.94%、prefill +3.51%、decode +2.13%。对这条流水线，预期增量本来就接近 0；同窗口还改了 RTD3，这点差异更可能来自电源管理而非解锁。
+
+判据是 **kernel 的累加器，不是量化名**：
+
+- Q4_K_M decode（batch ≤ 8）→ MMVQ，`dp4a` int8；prefill（batch > 8）→ MMQ，int8 MMA；
+- 视觉塔 F16 → cuBLAS，但 llama.cpp 的 F16 默认 compute type 是 `CUBLAS_COMPUTE_16F`（FP16 累加，本来就全速）；flash-attn 同为 half2 累加。
+
+所以这条链上除了极少量 F32acc 算子，没有可加速的 GEMM。「Q4A16」在 GGUF 里不存在，对应 AWQ/GPTQ 的 **W4A16**：llama.cpp 的 W4A16 仍是 int8/dp4a（或强制 cuBLAS 后的 F16acc）→ 不解锁；vLLM 在 Ampere 上给 AWQ/GPTQ/compressed-tensors W4A16 用的是 **Marlin**（`mma.sync … f32.f16.f16.f32`，FP32 累加）→ 在门内。想验证 4-bit 上的收益，用 vLLM + Marlin（如 `cyankiwi/Qwen3-VL-4B-Instruct-AWQ-4bit`，视觉塔保持 BF16）：prefill 的 GEMM 部分最多 ~2×（整段 prefill 约 1.3–1.6×），decode 不变，按解码占大头的时长结构端到端约 +5–10%。别期待翻倍——解锁后的 Marlin 只是回到 FP16 全速，GA10x 上 INT8 张量峰值本来就是 FP16 的 2×。
+
+对图库吞吐，比解锁更大的杠杆通常是**总 KV 预算内的并发槽位**：llama.cpp 的槽位受 `-c` 总量限制，8K/槽在 12 GB 上大约 5–6 槽；实际请求只有 ~1.6K token 时把每槽上下文降到 2–4K，槽位可上到 8–12，权重每步只读一次，摊薄收益才兑现。KV cache q8_0 可把 KV 读量减半。
+
+做 A/B 时两次引导只差解锁（解锁每引导易失），不要把 RTD3 混进同一窗口；先用同引导的 cuBLAS FP16→FP32acc GEMM 对照确认门确实开了（预期 ~1.8×；同矩阵两张 3060 12 GB——GA106 桌面与 `2520`——FP16/BF16 为 1.80–1.86×，INT8 基本不变），再把「GEMM 响应、Q4_K_M 不响应」并置。
 
 <a id="relock"></a>
 
@@ -565,9 +587,9 @@ USB4 隧道**直挂** eGPU（ASM2464PD，非独立 JHL 桥；[D#297](https://git
 
 三条边界，不看清就会对后面的步骤产生错误预期：
 
-- **自签不解决 `ssdiag`**。`pmxdrv.sys` 是 Intel/COMODO 2018 交叉签名、没有微软根，`tools/ssdiag/README.md` 的原话是 load is **expected** to be refused；它列的三个豁免（≤1607 升级来的系统 / Secure Boot 关闭 / 签名证书早于 2015-07-29）在这张 2018-10-24 签发的叶证书上都不成立。所以 SB 常开时，系统内读回默认走 `loader.log` 的 `HANDOFF-OUT`；`ssdiag` 仍可能加载（见下方两例反例），但不能依赖。Linux 侧 `tools/diag-unlock.py` 是零驱动路径，但**没有人在 Secure Boot 开启状态下验证过它**。要 `ssdiag --reapply` 修回锁，仍需临时关一次 SB。
+- **自签只解决引导链，不解决 `ssdiag` 的驱动签名**。`pmxdrv.sys` 是 Intel/COMODO 2018 交叉签名、没有微软根；按旧版 DSE 交叉签名豁免读法它会被拒，所以 `tools/ssdiag/README.md` 曾写 load is **expected** to be refused。但**在役记录已推翻“SB 开启必被拒”的绝对说法**：bailu974（2026-11-09）与 D#307（2026-11-28，SB=1/HVCI on/blocklist on）都在 Secure Boot 开启下加载成功并读到真实 `0x823xxx`。因此 SB 常开时不要把 `ssdiag` 预先判死：把预置警告当提示，按末尾 `driver service removed` + 非 badf 读数判读。`tools/diag-unlock.py` 是零驱动路径，但**没有人在 Secure Boot 开启状态下验证过它**。`ssdiag --reapply` 只在驱动确实加载成功时才可用；加载失败时仍需临时关一次 SB（或改走驱动加载前时窗）。
 
-  **一个反例数据点（2026-11-09，[bailu974 的记录](https://github.com/bailu974/nv-uefi-unlocker-on-SecureBoot)）**：一台 Insyde 笔记本（COLORFIRE MEOW R15 24）在 Secure Boot 开启下，`ssdiag` 打印了这条预置警告，**但驱动实际加载成功**——末尾有 `driver service removed`，且 `0x823xxx` 的 MMIO 读数完整（读不出这些值就说明驱动没在）。机理未知（该机的 DSE/漏洞驱动 blocklist 状态未采集），**默认预期仍是"被拒"**，但请把这条警告当作提示而非判词：看末尾的 `driver service removed` 与寄存器读数是否完整再下结论，回报时请附上你的结果是"加载成功"还是"被拒"——这能把上表往任一方向推。 **第二个反例（2026-11-28，[D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)，ASUS ROG Strix G733PZ，RTX 4080 Laptop）**：该机主配置为 SB off；排查轮在 `UEFISecureBootEnabled=1`、HVCI on、vulnerable-driver blocklist on 下，`ssdiag` 驱动同样加载成功并读到真实 `0x823xxx`（非 `0xbadf`）。DSE/SetupMode/db/dbx 状态未采集，机理仍未知；默认预期仍是“被拒”，请按末尾 `driver service removed` 与寄存器读数判读。
+  **在役证据（2026-11-09，[bailu974 的记录](https://github.com/bailu974/nv-uefi-unlocker-on-SecureBoot)）**：一台 Insyde 笔记本（COLORFIRE MEOW R15 24）在 Secure Boot 开启下，`ssdiag` 打印了这条预置警告，**但驱动实际加载成功**——末尾有 `driver service removed`，且 `0x823xxx` 的 MMIO 读数完整（读不出这些值就说明驱动没在）。机理未知（该机的 DSE/漏洞驱动 blocklist 状态未采集），**以实际加载结果为准**：看末尾的 `driver service removed` 与寄存器读数是否完整再下结论，回报时请附上你的结果是"加载成功"还是"被拒"——这能把上表往任一方向推。 **第二个数据点（2026-11-28，[D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)，ASUS ROG Strix G733PZ，RTX 4080 Laptop）**：该机主配置为 SB off；排查轮在 `UEFISecureBootEnabled=1`、HVCI on、vulnerable-driver blocklist on 下，`ssdiag` 驱动同样加载成功并读到真实 `0x823xxx`（非 `0xbadf`）。DSE/SetupMode/db/dbx 状态未采集，机理仍未知；不要用 SB 状态预判必然被拒，请按末尾 `driver service removed` 与寄存器读数判读。
 - **反作弊此前不保证，现有首个 Vanguard 实测通过**。自签不改 Secure Boot 的状态位；据维护者陈述 Vanguard（LoL）看的就是这个状态位。**2026-11-14 首个实测**：MOK+shim 路线下 Riot Vanguard 内核驱动干净加载、零 VAN9001/VAN9003（[D#243](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/243)，N=1 单机单游戏）——ACE 系仍未测，别把单点外推成保证。ACE 系校验 TPM/PCR[7] 链式记录，自签链的度量与原厂引导不同，不保证通过（机制与「刷进固件」的对比见下文[两条路的度量代价](#secureboot-vs-ffs)）。
 - **换版本必须重签**：签名后改一个字节即失效；`*.bin` 资产不参与 PE 校验，不需要签。
 
@@ -609,6 +631,10 @@ openssl x509 -in NVUEFI.crt -outform DER -out NVUEFI.cer
 `extendedKeyUsage=codeSigning` 不能省：Windows `signtool` 会校验它（`sbsign` 不校验）。私钥只留本机。路线 B 把文件名换成 `MOK.key` / `MOK.crt` / `MOK.der`，命令相同。
 
 **这一段是本节唯一被本项目实测过的命令**（OpenSSL 4.0.3，产出 `Key Usage: Digital Signature` + `Extended Key Usage: Code Signing` + DER 导出）。后面所有涉及 `sbsign`、`objcopy`、`sbverify`、`efi-updatevar`、`sbctl` 的步骤，以及任何固件操作，**都没有被执行过**，是按工具语义写的。
+
+### 第 0 步的自动化：制证脚本（2026-12-01）
+
+`tools/make-secureboot-cert.ps1` / `.sh` 把第 0 步打包成一条命令：生成**单机**代码签名证书（RSA3072、10 年、`CN=NVUU-SB-<主机名>-<日期>`）、导出 BIOS db 追加用的 DER `.cer`、可选同步签名 `BOOTX64.EFI`（PowerShell 走 `signtool`，bash 走 `sbsign`；两者输出在 README/脚本内打印追加步骤全文）。Windows 机器**不再需要 WSL**：PowerShell 5.1 即可（`New-SelfSignedCertificate` + `signtool`，本地已实测签名链路）。两个脚本均实测跑通（bash 版在 Git-Bash 需 `MSYS_NO_PATHCONV=1` 防 `-subj` 路径改写 + `cygpath` 归一化输出路径给 Windows 原生 openssl——已内置）。信任模型是**每机一张**：`.cer` 只信任本机这张证书签过的东西，`.pfx/.key` 不跨机复用、签完即可删；每次换 loader 二进制都要重签（签名逐字节覆盖；`*.bin` 资产不参与 PE 校验无需签）。sbat 注记：rc6+ 构建带 `.sbat` 节，自签 CA 进 db 不受 sbat 影响，除非 OEM 的 dbx/sbat 规则点名它。脚本打印的 db 追加步骤与下文路线 A 一致；**路线 A 本身仍未被本项目复现**（见下节）。
 
 ### 路线 A：把证书签进主板 db（二手报告，本项目未复现）
 
@@ -742,12 +768,12 @@ ACE 系（腾讯）用的是内核驱动 + 服务端策略，它可能同时看�
 | 发布件缺 `.sbat` | 本项目核对 v2.1.10 / v2.1.12-rc6 产物节表；#210 真机确认缺节时 shim 只回 `0x1A`；D#287 在 rc6 上按 `0x140093000` 补节后通过 | 已验证（产物层 + 真机） |
 | 第 0 步的 `openssl` 命令 | 本项目执行（OpenSSL 4.0.3） | 已验证 |
 | 路线 A（db 自签） | 二手反馈，无日志、无主板型号 | 未复现、未执行 |
-| Secure Boot 开启 + `ssdiag` | `tools/ssdiag/README.md`：expected to be refused；#210 据此选择不加载；**两例反例：bailu974（2026-11-09）与 [D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)（2026-11-28，G733PZ，SB=1/HVCI on/blocklist on）均加载成功并读到真实 `0x823xxx`** | 两例反例，机理未知；默认预期仍是被拒 |
+| Secure Boot 开启 + `ssdiag` | 旧 README 曾按 DSE 交叉签名读法写 expected to be refused；**两例在役数据：bailu974（2026-11-09）与 [D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)（2026-11-28，G733PZ，SB=1/HVCI on/blocklist on）均加载成功并读到真实 `0x823xxx`** | 两例 SB-ON 加载成功；机理未知，按实际加载结果判读 |
 | Secure Boot 开启 + `diag-unlock.py` | 无 | 未验证 |
 | 反作弊（Vanguard / ACE） | Vanguard 侧已有单个实测：MOK+shim 路线下 `vgk.sys`/`vgc` 干净加载、零 VAN 错误（[D#243](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/243)，2026-11-14）；ACE 系仍无实测 | 单点实测，N=1 |
 | 固件内置 FFS 路线 | `docs/dxe-driver-ffs-feasibility.md`（设计、风险、PCR[1]/BitLocker 影响） | 未实机验证 |
 | 路线 C（按文件信任） | [bailu974 记录](https://github.com/bailu974/nv-uefi-unlocker-on-SecureBoot)：Insyde 文件信任 + Enforce，全链跑通 | 一台机；本项目未复现 |
-| `ssdiag` 在 SB 开启下加载成功 | 同上记录 + [D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)：预置警告打印但驱动加载、MMIO 读数完整 | 两台机反例；机理未知，默认预期仍是被拒 |
+| `ssdiag` 在 SB 开启下加载成功 | 同上记录 + [D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)：预置警告打印但驱动加载、MMIO 读数完整 | 两台机 SB-ON 加载成功；机理未知，按实际加载结果判读 |
 | 内置 ESP + 改写 `Boot0000`（固件拒建新 `BootXXXX`，`err=87`） | 同上记录：`Boot2001` 兜底 + 备份脚本 | 一台机；偏离 README 纪律，自担风险 |
 
 跑了任一条路，欢迎回报**主板型号**、**`ssdiag` 是否被拒**、**BitLocker 是否弹过恢复密钥**、**`diag-unlock.py` 在 SB 开启下是否可读**——这四项各自能把上面的行往前推一格。
@@ -851,6 +877,16 @@ ssdiag 从 OS 发现 BAR0，不接受手填物理地址；会按需唤醒停泊�
 - **有效的 VM 数据点只有 VFIO/DDA 整卡直通**（[#135](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/135) 先例，guest 拿真 PF MMIO）。
 
 要验证宿主卡的解锁状态，探测点在**宿主**：Linux 宿主跑上游 gpu-unlock 的验证路径或 `tools/diag-unlock.py`；Windows 裸机跑 ssdiag。guest 里读出什么都不构成宿主证据。
+
+## 在 QEMU/OVMF + VFIO 整卡直通的虚拟机里跑，有哪些 VM 专属坑？
+
+**整卡直通（PF）是有效的 VM 形态**（[#135](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/135) 先例；GA102 ES `2205` 在 QEMU/OVMF 下的复核见 [evidence/vm-vfio-qemu-ga102-2205/report.md](evidence/vm-vfio-qemu-ga102-2205/report.md)）。vGPU / SR-IOV VF 窗不算有效形态，见上一节。VM 里另有三条坑值得先说：
+
+- **不要在引导或事务过程中对 QEMU 发 `SIGKILL`。** 引导被打断后客户机会进 WinRE，而 **WinRE 的 WinPE 镜像里通常没有 `virtio-blk` 驱动**——`diskpart → list vol` 只枚举到一个 CD-ROM，于是 `自动修复` / `chkdsk /f` / `bootrec` / `bcdboot` **全部必然失败**（它们摸不到系统盘），看起来像"系统坏了"，其实是盘没被枚举。正确恢复动作是**摘掉解锁盘、用原配置正常启动**（实测 24–26 秒进系统）；将来确需在 WinRE 里修引导，必须**临时把系统盘以 IDE/SATA 形态挂载**（WinPE 自带 AHCI 驱动），修完再换回 `virtio-blk`。
+- **没有键盘设备时 QMP `sendkey` 不可用。** `-nodefaults` + `usb-tablet` 这类组合下 `query-commands` 里没有 `sendkey`（直接调用回 `CommandNotFound`）。两条可行路径：① 加 `-device usb-kbd`，再用 `input-send-event` 发 qcode（`{"type":"key","data":{"down":true,"key":{"type":"qcode","data":"spc"}}}` 成对下发；连按多次安全，首个即放行）；② 改用武装模式（armed marker）5 秒倒计时，完全不需要键盘。
+- **D3 硬化要在起 QEMU 之前做。** 解锁是易失覆盖，D3cold 会抹掉它：`vfio_pci.disable_idle_d3=1`，并对 GPU/音频功能设 `d3cold_allowed=0`、`power/control=on`。宿主侧的 `NVreg_DynamicPowerManagement` 对绑在 `vfio-pci` 上的卡不适用。
+
+另外：`screendump` 在 `-display gtk` 下能直接取到 OVMF/loader 的文本控制台，确认闸门状态不必等客户机起来。
 
 <a id="pmxdrv"></a>
 

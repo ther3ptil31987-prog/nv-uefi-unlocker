@@ -8,6 +8,11 @@
 
 ## 1. 定位与能力边界
 
+> **这是一台"写链进、payload 出"的全自动攻击面生成器。** 输入一行任意 `地址=值` 写链，输出可直接点火的 64000 字节 boot 载荷——帧文法、gadget 地址、canary 纪律、逐 die 帧预算全部由生成器自动解决，人只写政策。
+> **对任何 PL0~3 任意层级可写的目标，理论上都能生成对应 payload**——无论 PLM 门把主机写挡在哪一层：落笔路径是签名固件自己在 heavy-secure 层内经熔丝窗写入，PLM 免疫、任意地址落点（3060 台架八类地址全落实证：0x1480/0x1fa824/28/0x8203f0/0x820040/0x8200fc）。
+> **一次引导攻打大量目标**：20 系单包至 **328 写**、30 系 **59 写**、40 系 **6 写** + 门开后宿主侧补写无限量——一次点火 = 整条链，不用循环多次引导。
+> 四系 × 三模式矩阵与逐格 FIELD 状态见 §4.5——宣传语背后每一格都有硅证据或如实标注的空格。
+
 falcgen 是一个**离线研究工具**（Rust，workspace 成员 `tools/falcgen`，零外部依赖），
 从解密 booter 明文出发完成三件事：
 
@@ -154,11 +159,13 @@ falcgen dis TU102_sec_plain.bin --base 0x100 --crypt --all-offsets > tu102-allof
 ### 4.2 `scan` — gadget 扫描
 
 ```bash
-falcgen scan <file> --base <va> [--crypt] [--check <va>,<va>,...]
+falcgen scan <file> --base <va> [--crypt] [--check <va>,<va>,...] [--dump <file>]
 ```
 
 前向行走分类（每偏移 ≤N 条，未知字节容忍），产出候选表；
-`--check` 对指定 VA 报 HIT/miss 及其原语标签。
+`--check` 对指定 VA 报 HIT/miss 及其原语标签；`--dump` 全量落盘
+（每候选一行：va、len、标签、**全路径**——普查形状分析的输入，
+2026-11-30 穷举普查用，25–27k 候选/die × 五 die）。
 
 ```bash
 falcgen scan TU102_sec_plain.bin --base 0x100 --crypt \
@@ -171,6 +178,26 @@ falcgen scan TU102_sec_plain.bin --base 0x100 --crypt \
 
 标签语义：`LCall`（长调用=链汇聚点）、`DmemStore/DmemLoad/DmemImm`（DMEM 访问）、
 `ParkSelf`（自旋=park 候选）、`LBra`。**新 die 的 gadget 族由此找回**（不抄钉值表）。
+
+### 4.2b `composite` — 复合 gadget 走链（lcall 截断闭合）
+
+```bash
+falcgen composite <file> --base <va> [--crypt] [--max-depth N] [--dump <file>] [--check <va>,...]
+```
+
+普查找在首个 lcall 处截断候选路径，"mpop → lcall(写叶子) → 叶子 ret 入
+下一帧" 的复合 gadget 因此不可见。本命令按 interp 的精确调用 ABI（lcall
+push 返回址 / ret pop / mpopaddret imm+帧槽直读）跟随调用（深度 ≤N），
+对每个字节偏移核算**净帧成本**（入口帧槽到下一帧槽的 sp 推进），报告
+「寄存器间址 I/O 写 + 帧槽返回」复合。`--check` 单 VA 调试（打印 end 类别
+/成本/sp 操作数/全路径）。
+
+**五 die 判决（2026-11-30，穷举普查配套）**：变量操作数写复合 = **0**；
+唯一 ret-frame 命中 = AD102 服务邮箱门铃族（cost=8，固定立即数
+0xd400/0x100000/0x80000，27 个为同一序列的 mid-entry 重叠解码）——
+无法携带解锁写。真实写 gadget 全部 canary 守护（0x6140/0x5f50 比对），
+静态路径在墙前终止——墙后只有 interp 动态执行可判（payload 均匀 canary
+让比对通过，这正是 stock 链的用法）。
 
 ### 4.3 `lst-compare` — envydis 对拍（oracle）
 
@@ -185,7 +212,7 @@ falcgen lst-compare <plain.bin> <envydis.lst> --base 0
 
 ```bash
 falcgen run <file> --base <va> [--trace] [--steps N] [--sig-len N] \
-            [--sig-hex XX..] [--break <pc>] [--no-stop-after-dma]
+            [--sig-hex XX..] [--sig-file <payload.bin>] [--break <pc>] [--no-stop-after-dma]
 ```
 
 | 参数 | 默认 | 说明 |
@@ -193,19 +220,39 @@ falcgen run <file> --base <va> [--trace] [--steps N] [--sig-len N] \
 | `--steps` | 20,000,000 | 步预算 |
 | `--sig-len` | 0x10 | 种子进 meta+0x50（stock=0x10；payload 模式=0xFA00） |
 | `--sig-hex` | 0xaa 填充 | 签名缓冲内容（hex 字节流） |
+| `--sig-file` | — | 签名缓冲从文件读（64000B payload 超命令行上限；synth --out 产物直接可喂） |
 | `--trace` | 关 | 全指令 trace（stdout，量大——重定向后 grep） |
 | `--break` | — | 执行到 PC 前停（帧链抓取点） |
 | `--no-stop-after-dma` | 关 | 关闭"首个触栈签名 DMA 后快照"的默认停车（继续跑到 halt/断点） |
 
+**输入形态注意**：run 的输入 = NS 桩 + 解密 SEC 的**拼接镜像**
+（`image[:sec_off] + <DIE>_sec_plain.bin`；interp 从 pc=0 的 NS 桩起步，
+`lcall 0x100` 进 SEC 入口）。直接喂 sec_plain 刻段会把 VA 0x100 对到段中段。
+
 **内置环境模型**（全部从 booter 自身代码逆向，改动需 trace 实证）：
 
-- WprMeta 种子于 DMEM 0x400（TU102 11-GiB 自洽布局；meta 校验链 0x89/0x8a/0x91… 依赖它）
+- WprMeta 种子于 DMEM 0x400（TU102 11-GiB 自洽布局；meta 校验链 0x89/0x8a/0x91… 依赖它）；
+  种子快照进 `meta_page`——**TU102 流程的 meta 回读走 XDMA（xdld dst=0x400）**，
+  非签名页 XDMA 装载默认传零曾把种子清成 0 → 0x89 magic 失败
+  （2026-11-30 修复：dst=0x400 装载交付 meta_page）
 - 服务邮箱（IO 0xd000-0xd500）：0xd000=就绪位 0x1c0000、0xd100=提交、0xd200=写载荷、
   0xd400=门铃/ack、0xd500=响应值（per-id 种子在 `seed_meta_sig_len`）
 - PRI 读服务（0xf27）：IO 0x1c100=行选、0x1c000=触发（f1 读/f2 写）、0x1c200=行数据
+- PTIMER（I[0xb00]/[0xc00]）：按步数单调时钟——冻结 0 曾让描述符遍历的超时环死锁
+  （2026-11-30 修复）
 - fuse 行表（0xa00 状态、0x21434/0x118128/0x118234/0x20800/4、0x1fa81c-28 WPR2/FRTS 活值…）
 - XDMA：$xdbase 页基址 + xdld/xdst 0x100B 块 + xdwait 完成；快照 = sig-page（xdbase=6）
-  且触及 0xff00+
+  且触及 0xff00+；**越出模型 DMEM 的目标窗（TU102 RM 装载的 xdbase 派生 0xdf8xx）
+  按 `xdma_dropped` 计数并打印在 run 摘要**——静默丢弃改为可见
+
+**TU102 深流程边界（2026-11-30 定谳）**：meta 校验全过（0x89 消失）→ RM 装载
+13.8M 步 → **预期值阶段退出，状态 1**——0xd500 响应被 `0x7b6d` 比对器与
+meta 派生期望值对账，常数种子过不去；推进需要按 meta 派生每 id 响应
+（有界后续）。`tests/replay.rs`（env 门控 `FALCGEN_SEC_DIR`，`#[ignore]`，
+release 下 `cargo test --release --test replay -- --ignored` 显式跑）把这条
+包络钉成回归：>1M 步 + 出口状态 1 双断言。sig-DMA 触栈快照（认证几何包络）
+在 TU102 上暂不触发——装载窗在模型 DMEM 外，见 `xdma_dropped`；GA 线流程
+不受影响。
 
 **输出**：`halted/reason/steps` + DMA 副本表 + 栈尾 dump（非零词，带 canary/imem-range 标注）
 或 IO 写尾表。
@@ -226,12 +273,17 @@ falcgen run TU102_sec_plain.bin --base 0x100 --steps 50000000 --break 0x39bb
 
 ```bash
 falcgen synth [--family tu102|tu11x|ga102|ad102]
-              (--writes <addr>=<val>[,...] | --gate ss | --gate bar1 --bar1-size <GiB>)
+              (--writes <addr>=<val>[,...] | --gate ss |
+               --gate pivot [--writes ...] | --gate pivot-10w |
+               --gate pivot-cycle --cycle-count N [--cycle-period P] [--cycle-phase S] [--cycle-base HEX] [--cycle-target HEX] |
+               --gate six [--writes <addr>=<val>,... (1..=6)] |
+               --gate restore | --gate bar1 --bar1-size <GiB> | --gate dive [--dive-hops N])
               [--marker <hex>] [--golden <file>] [--out <file>]
 ```
 
 - `--writes`：写链（十六进制，`addr=value` 逗号分隔；无 `=` 视为 value=0）。
-  **写链 = 唯一政策输入**，顺序 = 执行顺序。与 `--gate` 互斥。
+  **写链 = 唯一政策输入**，顺序 = 执行顺序。与 `--gate` 互斥（pivot/six 除外：
+  它们的写链参数化各自的结构帧）。
 - `--gate ss`：各族出厂解锁链预设（tu102/tu11x：FEAT PLM 0x409650 + WPR2_HI=0；
   ga102：0x823804 单写；ad102：四写链）。四个预设的产物被 `tests/goldens.rs`
   钉死在四张 pinned SHA 上逐字节验收（b0ec9029 / c79208ac / 2a0aa1f8 / 44c36b2d）。
@@ -239,17 +291,81 @@ falcgen synth [--family tu102|tu11x|ga102|ad102]
   **2^n 尺寸表**（64MiB<<i：TU106 0x02=256MiB、AD102 0x9=32GiB、0xa=64GiB 三点
   交叉验证；CYA=(index-4)<<3 两点拟合）。**只有 64G 有实证**（marker 0x67b00004
   产物 = cf3566d0，八卡工件）；其余档产 manifest 标 UNPROVEN。
-- `--marker`：仅 ad102（唯一带邮箱 marker 的载荷）；bar1 门默认 0x67b00004。
+- `--marker`：仅 ad102 四写/bar1 路径（唯一带邮箱 marker 的载荷）；bar1 门默认
+  0x67b00004；`--gate six`/`--gate dive` 拒收（它们的完成 marker 是结构常量）。
 - `--golden`：对照物（不入库！）；逐字节比对，差异报前 8 处（带 DMEM 偏移）。
 - `--out`：写出产物（同样不入库），并落 manifest 侧车 `<out>.manifest.txt`
   （写链、marker、预期读回、前置条件、UNPROVEN 标记）。
 
 **写数预算（机械边界）**：链帧必须落在 chain_base 与 tail_base 之间（Turing
 文法 (0xff80-0xff50)/0x18=2），GA/Ada put-list 模板容量即上限——
-tu102/tu11x=2、ga102=1、ad102=4。超预算硬拒并打印全表；第三写（如 CMP Gen2
-的 XP3G 0x8e1b0）在 Turing 上进不去，突破需 pivot 重排（cmp50hx stockflow 式，
-逐 gadget 重审计）。"`--gate ss`" 是与金标对拍的验收面；"`--writes`" 是通用
-逃生口（产物标 unproven）。
+tu102/tu11x=2、ga102=1、ad102=4。超预算硬拒并打印全表（含各族 gate 车道）。
+
+**payload 模式矩阵（2026-11-30 定稿；每格命令均已实跑验证，replay/硅证据见注记）**：
+
+| 系 | 家族（文法） | 传统模式 | recipes 六写 `--gate six` | pivot `--gate pivot` |
+|---|---|---|---|---|
+| 20 系 | tu102（TU10x） | **2 写**；b0ec9029 金标（attempt3 时代 FIELD-PROVEN；attempt12-15 时代窗口文法对本机派发栈深漂移敏感，台架现役推荐 pivot） | **6 写，实机未验证成功**（v3 $r2 派发契约；attempt12-14 上硅四连败，FIELD-FAILED 警示已挂——实机用 pivot） | **2..=328 写，FIELD-PROVEN**（CMP50 stockflow attempt5/9/10/14；固定窗口前缀 FEAT+SS0，用户写链填次级槽/pitch 栅格） |
+| 16 系 | tu11x（TU116/117） | **2 写**；c79208ac 金标 | **6 写，replay 全绿 / FIELD-UNPROVEN**（TU102 v3 契约 + TU116 exit 双胞胎 0x7e9a + 栈词种 3；**16 系台架卡已就位待首秀**） | **0：census 四路关闭**——无 `mov $sp` 载具（stockflow 不可行）、无大 \|imm\| 单跳、负 imm 全奇净步距（-0x27/-1/+15，对齐墙类）、对齐正步距最大 +0xAC 跨不过 0x000-0x600 非控区（wrap 语义未证亦无需证） |
+| 30 系 | ga102（GA 线） | **1 写**；2a0aa1f8 金标，任意 A/V | **6 写，FIELD-PROVEN**（GA106 B5：canary-pre 6/6） | **2..=59 写，FIELD-PROVEN**（GA106 B6：depth59 59/59 满走精确命中；writes[0] 结构性固定 = PLM flip，writes[1..] 自由） |
+| 40 系 | ad102（Ada） | **恰 4 写**；44c36b2d 金标（AD106 三台硅 + family 粒度；bar1 预设同容量） | **6 写，FIELD-PROVEN**（AD107 G614JV 首发三证全中；0x256F 系直入文法逐构建重推导——recipes 原版移植按发布即坏，probe 钉死） | **0：五墙终局**（设计四墙 + 硅对齐墙 EXCI=0x00acd59c，docs/pivot-research.md §6） |
+
+矩阵命令（写链一律自由 A/V；六写 1..=6 条不足重复末项 = kmod 批量语义）：
+
+```bash
+# 传统模式（预算内任意写链；超预算硬拒并打印全表）
+falcgen synth --family tu102 --writes 0x409650=0xffffffff,0x1fa828=0x0
+falcgen synth --family tu11x --writes 0x409650=0xffffffff,0x1fa828=0x0
+falcgen synth --family ga102 --writes 0x823804=0xffffffff
+falcgen synth --family ad102 --writes 0x1fa7cc=0xfffff0ff,0x9a0148=0xffffffff,0x1fa7c4=0xffffffff,0x823804=0xffffffff
+
+# recipes 六写
+falcgen synth --family tu11x --gate six --writes 0x409650=0xffffffff,0x409664=0x88888888,0x40966c=0x8,0x1fa828=0x0,0x1fa824=0x1ffffe00,0x1488=0xc0de0001  # 16 系：待台架首秀
+falcgen synth --family ga102 --gate six --writes ...   # 30 系：B5 实证
+falcgen synth --family ad102 --gate six --writes ...   # 40 系：G614JV 实证（stock marker 0x67b00001 结构性）
+falcgen synth --family tu102 --gate six --writes ...   # 20 系：FIELD-FAILED，勿上实机
+
+# pivot 任意写
+falcgen synth --family tu102 --gate pivot --writes A=V,...                  # 2..=328
+falcgen synth --family ga102 --gate pivot --writes 0x823804=0xffffffff,...  # 2..=59
+
+# 辅助仪器
+falcgen synth --family tu102 --gate pivot-10w                     # 10 写 no-close FIELD-PROVEN 预设（2036fd08）
+falcgen synth --family tu102 --gate pivot-cycle --cycle-count N   # 深度仪 11..=328
+falcgen synth --family ga102 --gate pivot-cycle --cycle-count N   # 深度仪 3..=59（B6 满走精确命中）
+falcgen synth --family ga102 --gate restore                       # 46 写冷值还原实验件
+falcgen synth --family ad102 --gate bar1 --bar1-size 64           # BAR1 2^n（64G = 八卡实证）
+falcgen synth --family ad102 --gate dive --dive-hops N            # 零写走链探针（FIELD-FAILED：对齐墙）
+```
+
+**六写车道注记**：**见证寄存器 = 0x1480/0x1484**（与 loader 的 canary 寄存器
+同址——`CANARY-PRE` 行与新 EFI 的 `POST-BOOT: WITNESS (pre-FLR)` 行都读
+它）；必须在 **FLR 前读**（scratch 在 walk 后数秒被 booter 自身清理擦除，
+B2/B4 的零 = 读晚 2.4s 的擦除竞态伪影，非未投递）。判别式首秀惯例
+（AD107 先例）：第一发用递增见证写（零门写），走链健康三证全中后再上
+真门链。
+
+**GA10x 车道注记**：3060（10de:2504）上 PLM 过 FLR 存活（AON），宿主侧
+SS0/SS1 补写（loader 内建）即完成解锁；no-FLR 模式 = legacy 驱动死锁
+（B7 定谳：已发射的 heavy-secure SEC2 只能被 FLR 或断电停止），仅取证用。
+
+**TU102 pivot 注记**：CMP50 stockflow 逐字生成器（fill=0xCBD + 159 词显式
+表，金标钉 0c65b775）——链内容 FEAT 开 → SS0 → pivot（pop-r0-r6 载
+r6=0xC100 → 0x64EC mov $sp $r6）→ 次级栈（SS1/relock/XP3G×4/WPR2/SEC2
+解保护）→ INV_INS 自毁停机。relock 尾 = 驱动看到 stock PLM（交棒接受度
+解）；终态 PLM=0x8f + SS 锁存 = 合法解锁形。pivot-10w = **10 写不关门链**
+预设（SS1 / WPR2 HI 清 + LO 恢复冷值 / SEC2 解保护×2 / 五枚 SW_SCRATCH
+标记，无 relock 尾；2036fd08 = attempt7/8 两驱动栈都接受的 H 载荷）。
+参数化：≤10 写与金标逐字节一致；**>10 走 pitch 栅格拼接**（续接点
+V10+0x30=0xBCFC，非 0xBD00，差 4 字节相位即死；12 词模板每 0x30 续写，
+尾块整体上移；几何容量 328 = 0xF910 窗口下界；回放实证 150 写，150-328
+= interp 读回粗糙区，manifest 按写数打印 proven 级别）。WPR2 HI 清 + LO
+恢复冷值为槽位原生对——TU11x 交棒方向（#246/#280）可直接组合。
+
+**TU11x 交棒 caveat**：580.x GSP-RM 在 TU11x 上两种形态都拒 PLM-open 交棒
+（#246），relock 尾 0xffffffef 仅 TU102 实证（#103/#240）——16 系 SS 解锁
+的驱动接受度 = 台架头号观察点；six-witness 判别式（零门写）不受影响。
+"`--gate ss`" 是与金标对拍的验收面；"`--writes`" 是通用逃生口（产物标 unproven）。
 
 ```bash
 falcgen synth --writes 0x409650=0xffffffff,0x1fa828=0 \

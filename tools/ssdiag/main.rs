@@ -1,3 +1,20 @@
+//! ssdiag v0.8.22 (2026-12-01): an opt-in `--features throttlestop` build
+//! replaces the physical-memory transport with a bundled, SHA-256-pinned
+//! ThrottleStop.sys (one bounded IOCTL per dword). It is invoked exactly like
+//! the default pmxdrv build - no extra flags; the driver is still loaded only
+//! for the probe and stopped+deleted on every exit path.
+//! ssdiag v0.8.21 (2026-11-30): the RIR macro read becomes default-on with
+//! --fuserows (owner decision, no die gate): 8 rows via DEBUGCTRL.RWL, 16
+//! slots decoded, DEBUGCTRL/FUSEADDR restored+verified; --no-rir opts out,
+//! an aborted/disagreeing row dump still skips the second write class.
+//! ssdiag v0.8.20 (2026-11-30): the --fuserows FUSE DECODE layers for the
+//! appendable-FF pool - bit5 type split, last-writer-wins overlay, GA10x
+//! 11-bit data signature ((data & 0xc007)==0), GA100 16-bit contrast, FF-run
+//! detection (the 30-series 0xef rule, with Ada's real pool auto-selected at
+//! 0x142 because its FPF extends past 0xee), the index*11 bitmap hypothesis
+//! with a device-id self-check (the card's own PCI id must appear in the
+//! packed stream) and the 0x05a/0x05b PKC-candidate note. Read-only decode;
+//! see docs/fuserow-ff-grammar.md.
 //! ssdiag v0.8.12 - in-OS NVIDIA register diagnosis + separate-lock re-apply.
 //! v0.8.12 adds --bar1-scan (READ-ONLY): config control 0xBC0 (the hardware
 //! aperture the device decodes) + a 0xff-saturation boundary scan across the
@@ -252,17 +269,38 @@
 use sha2::{Digest, Sha256};
 use std::ptr;
 
+mod fuse_decode;
+
 // ---------------------------------------------------------------- embedded driver
 
 /// In-tree copy of nvoc `core/src/kmd/pmxdrv.sys` (Intel 2019 Authenticode
 /// build). Pinned hash must equal nvoc's `PMXDRV_SYS_SHA256`; startup
-/// verifies and fails closed on any mismatch.
+/// verifies and fails closed on any mismatch. Compiled out of the opt-in
+/// ThrottleStop build, which carries its own pinned image instead.
+#[cfg(not(feature = "throttlestop"))]
 const PMXDRV_SYS: &[u8] = include_bytes!("pmxdrv.sys");
+#[cfg(not(feature = "throttlestop"))]
 const PMXDRV_SYS_SHA256: &str =
     "b1a8ee1222eea5f199028d90b9b77c2acf46d6d84a9e125403b2888c6f681c72";
 
 const SERVICE_NAME: &str = "SSDIAG_PMXDRV";
+#[cfg(not(feature = "throttlestop"))]
 const TEMP_SYS: &str = "ssdiag-pmxdrv.sys";
+
+/// One line of the runtime help: which driver this binary carries. The two
+/// builds share one command line, so only this paragraph differs.
+#[cfg(feature = "throttlestop")]
+const DRIVER_HELP: &str =
+    "ThrottleStop.sys embedded (TechPowerUp 3.0.0.0, hash-pinned; CVE-2025-7771),
+    deployed as its own service on demand and stopped+deleted on every exit
+    path. The command line is identical to the default pmxdrv build - the
+    executable selects the transport; no selector flags exist.";
+#[cfg(not(feature = "throttlestop"))]
+const DRIVER_HELP: &str =
+    "pmxdrv.sys embedded (Intel-signed, hash-pinned), deployed as its own service
+    on demand and stopped+deleted on every exit path. A separate --features
+    throttlestop build bundles ThrottleStop.sys as a drop-in transport instead,
+    with the same command line.";
 
 // ---------------------------------------------------------------- win32
 
@@ -1987,7 +2025,7 @@ fn inventory_advisories(gpus: &[Gpu], inv: &InventorySummary) {
             println!(
                 "{}",
                 yellow(
-                    "ADVISORY: Turing adapter in LEGACY driver mode - unlocking it WILL TDR (Code 43 / watchdog storm); run tools/windows/enable-turing-unlock.ps1 and fully RESTART first (a hibernate resume does not apply it)"
+                    "ADVISORY: Turing adapter in LEGACY driver mode - the big-WPR geometry historically TDRs here (Code 43 / watchdog storm); run tools/windows/enable-turing-unlock.ps1 and fully RESTART first (a hibernate resume does not apply it); rc11+ ships small-WPR as the Turing default, legacy-accepted on the TU106 bench 2026-11-30 (attempt8)"
                 )
             );
         }
@@ -2051,6 +2089,7 @@ const SERVICE_DEMAND_START: u32 = 3;
 const SERVICE_ERROR_NORMAL: u32 = 0;
 const SERVICE_CONTROL_STOP: u32 = 1;
 const SERVICE_STOPPED: u32 = 1;
+#[cfg(not(feature = "throttlestop"))]
 const ERROR_NOT_SAFEBOOT_SERVICE: u32 = 1084;
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
@@ -2433,7 +2472,7 @@ impl PmxDrv {
         Ok(())
     }
 
-    fn map_physical(&self, pa: u64, pages: u32) -> Result<u64, String> {
+    fn map_va(&self, pa: u64, pages: u32) -> Result<u64, String> {
         let mut request = [0u8; 24];
         request[0..4].copy_from_slice(&REQ_LEN.to_le_bytes());
         request[4..12].copy_from_slice(&pa.to_le_bytes());
@@ -2452,11 +2491,26 @@ impl PmxDrv {
         Ok(va)
     }
 
-    fn unmap_physical(&self, va: u64) {
+    fn unmap_va(&self, va: u64) {
         let mut request = [0u8; 24];
         request[0..4].copy_from_slice(&REQ_LEN.to_le_bytes());
         request[16..24].copy_from_slice(&va.to_le_bytes());
         let _ = self.forward(IOCTL_UNMAP_PHYS, &mut request);
+    }
+}
+
+impl Phys for PmxDrv {
+    fn map_physical<'a>(&'a self, pa: u64, pages: u32) -> Result<PhysWindow<'a>, String> {
+        let va = self.map_va(pa, pages)?;
+        Ok(PhysWindow {
+            base: pa,
+            len: (pages as u64) << 12,
+            backend: WindowBackend::Mapped { va, drv: self },
+        })
+    }
+
+    fn transport_name(&self) -> &'static str {
+        "pmxdrv"
     }
 }
 
@@ -2466,6 +2520,85 @@ impl Drop for PmxDrv {
             win::CloseHandle(self.handle);
         }
     }
+}
+
+// ---------------------------------------------------------------- transport surface
+
+/// One physical window, read/written as dwords. The probe code never sees a
+/// raw VA: the pmxdrv backend maps once (the original behaviour), while the
+/// ThrottleStop backend has no mapping and turns every access into a bounded
+/// physical-address IOCTL. Out-of-window accesses answer all-ones (reads) or
+/// are ignored (writes), preserving the probe's old last-resort guard.
+struct PhysWindow<'a> {
+    // Only the ThrottleStop backend needs the physical base (the mapped
+    // backend already carries a VA); keep it for both so a window always
+    // describes the physical range it was asked for.
+    #[allow(dead_code)]
+    base: u64,
+    len: u64,
+    backend: WindowBackend<'a>,
+}
+
+enum WindowBackend<'a> {
+    Mapped { va: u64, drv: &'a PmxDrv },
+    #[cfg(feature = "throttlestop")]
+    ThrottleStop { drv: &'a ts::ThrottleStop },
+}
+
+impl PhysWindow<'_> {
+    #[inline]
+    fn in_range(&self, off: u32) -> bool {
+        (off as u64)
+            .checked_add(4)
+            .map_or(false, |end| end <= self.len)
+    }
+
+    #[inline]
+    fn read32(&self, off: u32) -> u32 {
+        if !self.in_range(off) {
+            return 0xFFFF_FFFF;
+        }
+        match &self.backend {
+            WindowBackend::Mapped { va, .. } => unsafe {
+                ((*va + off as u64) as *const u32).read_volatile()
+            },
+            #[cfg(feature = "throttlestop")]
+            WindowBackend::ThrottleStop { drv } => drv.read32(self.base + off as u64),
+        }
+    }
+
+    #[inline]
+    fn write32(&self, off: u32, val: u32) {
+        if !self.in_range(off) {
+            return;
+        }
+        match &self.backend {
+            WindowBackend::Mapped { va, .. } => unsafe {
+                ((*va + off as u64) as *mut u32).write_volatile(val)
+            },
+            #[cfg(feature = "throttlestop")]
+            WindowBackend::ThrottleStop { drv } => drv.write32(self.base + off as u64, val),
+        }
+    }
+}
+
+impl Drop for PhysWindow<'_> {
+    fn drop(&mut self) {
+        match &self.backend {
+            WindowBackend::Mapped { va, drv } => drv.unmap_va(*va),
+            #[cfg(feature = "throttlestop")]
+            // No mapping to release: each ThrottleStop access was a
+            // self-contained IOCTL.
+            WindowBackend::ThrottleStop { .. } => {}
+        }
+    }
+}
+
+/// The probe needs exactly one operation from a transport: claim a physical
+/// window. The returned object owns the unmap for the mapped backend.
+trait Phys {
+    fn map_physical<'a>(&'a self, pa: u64, pages: u32) -> Result<PhysWindow<'a>, String>;
+    fn transport_name(&self) -> &'static str;
 }
 
 // ---------------------------------------------------------------- driver lifecycle
@@ -2488,6 +2621,7 @@ fn service_stop_and_wait(svc: win::Handle) -> Result<(), String> {
 
 /// The embedded payload's pinned-hash gate, shared by the deploy path and the
 /// safe-mode staging (both refuse to touch anything on a mismatch).
+#[cfg(not(feature = "throttlestop"))]
 fn verify_embedded_hash() -> Result<(), String> {
     let mut h = Sha256::new();
     h.update(PMXDRV_SYS);
@@ -2505,6 +2639,7 @@ fn verify_embedded_hash() -> Result<(), String> {
 /// processes racing one fixed Temp path made the loser fail with os error 32
 /// while the winner's service held the file; a per-pid name lets concurrent
 /// invocations coexist and each cleanup remove only its own copy).
+#[cfg(not(feature = "throttlestop"))]
 fn deploy_driver() -> Result<(), String> {
     verify_embedded_hash()?;
 
@@ -2658,36 +2793,46 @@ unsafe extern "system" fn console_ctrl(_event: u32) -> i32 {
 /// Own-the-service cleanup: stop + delete + remove the temp .sys (retry a
 /// short while - the kernel releases the image mapping with a small delay).
 fn cleanup_driver() {
-    unsafe {
-        let mgr = win::OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CREATE_SERVICE);
-        if mgr.is_null() {
-            return;
+    // The ThrottleStop build owns a different service name and temp file; its
+    // cleanup is a no-op unless this process actually touched it.
+    #[cfg(feature = "throttlestop")]
+    ts::cleanup();
+    // pmxdrv cleanup exists only in the build that can deploy pmxdrv: in the
+    // ThrottleStop build the service is never created and the temp file never
+    // exists, so this would only add a 2 s retry loop to every exit.
+    #[cfg(not(feature = "throttlestop"))]
+    {
+        unsafe {
+            let mgr = win::OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CREATE_SERVICE);
+            if !mgr.is_null() {
+                let name_w = wide(SERVICE_NAME);
+                let svc = win::OpenServiceW(mgr, name_w.as_ptr(), SERVICE_ALL_ACCESS);
+                if !svc.is_null() {
+                    let _ = service_stop_and_wait(svc);
+                    win::DeleteService(svc);
+                    win::CloseServiceHandle(svc);
+                }
+                win::CloseServiceHandle(mgr);
+            }
         }
-        let name_w = wide(SERVICE_NAME);
-        let svc = win::OpenServiceW(mgr, name_w.as_ptr(), SERVICE_ALL_ACCESS);
-        if !svc.is_null() {
-            let _ = service_stop_and_wait(svc);
-            win::DeleteService(svc);
-            win::CloseServiceHandle(svc);
+        let sys_path = std::env::temp_dir().join(format!("ssdiag-pmxdrv-{}.sys", std::process::id()));
+        // 50 ms grain over the same 2 s worst-case budget - the kernel releases
+        // the image mapping with a small delay after the stop, and the coarse
+        // 200 ms steps used to pay that delay in multiples
+        for _ in 0..40 {
+            if std::fs::remove_file(&sys_path).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        win::CloseServiceHandle(mgr);
+        // Best-effort sweep of the legacy fixed name (pre-0.8.14 builds left it
+        // behind when a racing invocation died before cleanup).
+        let _ = std::fs::remove_file(std::env::temp_dir().join(TEMP_SYS));
     }
-    let sys_path = std::env::temp_dir().join(format!("ssdiag-pmxdrv-{}.sys", std::process::id()));
-    // 50 ms grain over the same 2 s worst-case budget - the kernel releases
-    // the image mapping with a small delay after the stop, and the coarse
-    // 200 ms steps used to pay that delay in multiples
-    for _ in 0..40 {
-        if std::fs::remove_file(&sys_path).is_ok() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    // Best-effort sweep of the legacy fixed name (pre-0.8.14 builds left it
-    // behind when a racing invocation died before cleanup).
-    let _ = std::fs::remove_file(std::env::temp_dir().join(TEMP_SYS));
 }
 
-fn ensure_driver() -> Result<PmxDrv, String> {
+#[cfg(not(feature = "throttlestop"))]
+fn ensure_pmx() -> Result<PmxDrv, String> {
     // Tier-2 refusal sits before the borrow path too: an already-running
     // PMXDRV-class driver would take the same ECAM read into the same
     // bugcheck, so borrowing is no safer than deploying here.
@@ -2713,6 +2858,342 @@ fn ensure_driver() -> Result<PmxDrv, String> {
     PmxDrv::try_open().ok_or_else(|| "service started but \\\\.\\PMXDRV never appeared".into())
 }
 
+// ---------------------------------------------------------------- ThrottleStop fallback
+//
+// A second physical-memory transport, compiled only with
+// `--features throttlestop`. pmxdrv's DriverEntry returns win32 31 on some
+// machines; this path keeps the read-only probe alive there with a different
+// signed driver. The pin is the exact TechPowerUp 3.0.0.0 build used by the
+// cmp50hx tool (CVE-2025-7771) - the IOCTL ABI is version-specific, so any
+// other file is refused.
+//
+// Deployment model mirrors pmxdrv: the pinned driver is bundled inside the
+// feature build, SHA-256 re-verified at startup, extracted under our own
+// `SSDIAG_TS` service (demand-start), and stopped+deleted with the temp copy
+// removed on every exit path. There is no transport flag and no driver-path
+// flag - this build is the ThrottleStop drop-in for the default pmxdrv build.
+// The driver exposes arbitrary physical R/W, so the PhysWindow wrapper bounds
+// every access to the discovered BAR/ECAM range; the default probe stays
+// read-only.
+#[cfg(feature = "throttlestop")]
+mod ts {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    pub const SERVICE_NAME: &str = "SSDIAG_TS";
+    pub const SYS_SHA256: &str =
+        "16f83f056177c4ec24c7e99d01ca9d9d6713bd0497eeedb777a3ffefa99c97f0";
+    pub const SYS_SIZE: usize = 50_216;
+    /// Bundled copy; the feature build is self-contained like the pmxdrv path.
+    const SYS_IMAGE: &[u8] = include_bytes!("ThrottleStop.sys");
+    const IOCTL_READ: u32 = 0x8000_6498;
+    const IOCTL_WRITE: u32 = 0x8000_649C;
+    const DEVICE_PATHS: [&str; 2] = [r"\\.\SSDIAG_TS", r"\\.\ThrottleStop"];
+
+    static TOUCHED: AtomicBool = AtomicBool::new(false);
+    static IO_ERROR_REPORTED: AtomicBool = AtomicBool::new(false);
+
+    pub struct ThrottleStop {
+        handle: win::Handle,
+    }
+
+    impl ThrottleStop {
+        #[inline]
+        pub(super) fn read32(&self, pa: u64) -> u32 {
+            match read_phys(self.handle, pa) {
+                Ok(v) => v,
+                Err(e) => {
+                    io_error("read", pa, &e);
+                    0xFFFF_FFFF
+                }
+            }
+        }
+
+        #[inline]
+        pub(super) fn write32(&self, pa: u64, val: u32) {
+            if let Err(e) = write_phys(self.handle, pa, val) {
+                io_error("write", pa, &e);
+            }
+        }
+    }
+
+    impl Phys for ThrottleStop {
+        fn map_physical<'a>(&'a self, pa: u64, pages: u32) -> Result<PhysWindow<'a>, String> {
+            if pages == 0 {
+                return Err("zero-page physical window".into());
+            }
+            Ok(PhysWindow {
+                base: pa,
+                len: (pages as u64) << 12,
+                backend: WindowBackend::ThrottleStop { drv: self },
+            })
+        }
+
+        fn transport_name(&self) -> &'static str {
+            "ThrottleStop"
+        }
+    }
+
+    impl Drop for ThrottleStop {
+        fn drop(&mut self) {
+            unsafe {
+                win::CloseHandle(self.handle);
+            }
+        }
+    }
+
+    fn io_error(op: &str, pa: u64, e: &str) {
+        if !IO_ERROR_REPORTED.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "ThrottleStop {op} at {pa:#x} failed ({e}) - later failures suppressed; affected reads/writes are invalid"
+            );
+        }
+    }
+
+    fn read_phys(handle: win::Handle, pa: u64) -> Result<u32, String> {
+        let input = pa.to_le_bytes();
+        let mut out = [0u8; 4];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            win::DeviceIoControl(
+                handle,
+                IOCTL_READ,
+                input.as_ptr().cast(),
+                input.len() as u32,
+                out.as_mut_ptr().cast(),
+                out.len() as u32,
+                &mut returned,
+                ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!("DeviceIoControl failed (win32 {})", last_err()));
+        }
+        if returned < 4 {
+            return Err(format!("short read ({returned} bytes)"));
+        }
+        Ok(u32::from_le_bytes(out))
+    }
+
+    fn write_phys(handle: win::Handle, pa: u64, val: u32) -> Result<(), String> {
+        let mut input = [0u8; 12];
+        input[..8].copy_from_slice(&pa.to_le_bytes());
+        input[8..].copy_from_slice(&val.to_le_bytes());
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            win::DeviceIoControl(
+                handle,
+                IOCTL_WRITE,
+                input.as_ptr().cast(),
+                input.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!("DeviceIoControl failed (win32 {})", last_err()));
+        }
+        Ok(())
+    }
+
+    fn temp_path() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ssdiag-throttlestop-{}.sys", std::process::id()))
+    }
+
+    fn verify_image(bytes: &[u8], source: &str) -> Result<(), String> {
+        if bytes.len() != SYS_SIZE {
+            return Err(format!(
+                "{source} is {} bytes, pinned build is {SYS_SIZE} - version/ABI drift, refusing",
+                bytes.len()
+            ));
+        }
+        let mut h = Sha256::new();
+        h.update(bytes);
+        let got = format!("{:x}", h.finalize());
+        if got != SYS_SHA256 {
+            return Err(format!(
+                "{source} SHA-256 {got} != pinned {SYS_SHA256} - refusing to load"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Embedded by default, exactly like pmxdrv: no path flag, hash-gated at
+    /// startup, extracted to %TEMP% only for the probe.
+    fn load_embedded() -> Result<&'static [u8], String> {
+        verify_image(SYS_IMAGE, "embedded ThrottleStop.sys")?;
+        Ok(SYS_IMAGE)
+    }
+
+    unsafe fn stop_delete(name: &str) {
+        let mgr = win::OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CREATE_SERVICE);
+        if mgr.is_null() {
+            return;
+        }
+        let name_w = wide(name);
+        let svc = win::OpenServiceW(mgr, name_w.as_ptr(), SERVICE_ALL_ACCESS);
+        if !svc.is_null() {
+            let _ = service_stop_and_wait(svc);
+            win::DeleteService(svc);
+            win::CloseServiceHandle(svc);
+        }
+        win::CloseServiceHandle(mgr);
+    }
+
+    /// Stop+delete our service (if any) and remove this process's temp copy.
+    /// Called before a deploy (stale leftovers) and from the shared cleanup.
+    pub fn cleanup() {
+        if !TOUCHED.load(Ordering::Relaxed) {
+            return;
+        }
+        unsafe {
+            stop_delete(SERVICE_NAME);
+        }
+        // Give the SCM a beat to finish the delete before CreateService may
+        // reuse the name; the kernel also releases the image mapping lazily.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let sys_path = temp_path();
+        for _ in 0..40 {
+            if std::fs::remove_file(&sys_path).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn deploy(bytes: &[u8]) -> Result<(), String> {
+        let sys_path = temp_path();
+        std::fs::write(&sys_path, bytes)
+            .map_err(|e| format!("extract to {} failed: {e}", sys_path.display()))?;
+        let readback =
+            std::fs::read(&sys_path).map_err(|e| format!("re-read failed: {e}"))?;
+        if readback != bytes {
+            return Err("extract re-read mismatch (partial write?)".into());
+        }
+        let abs = if sys_path.is_absolute() {
+            sys_path
+        } else {
+            std::env::current_dir().unwrap().join(&sys_path)
+        };
+        let path_w = wide(format!(r"\??\{}", abs.to_string_lossy()).as_str());
+        let name_w = wide(SERVICE_NAME);
+
+        unsafe {
+            let mgr =
+                win::OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CREATE_SERVICE);
+            if mgr.is_null() {
+                return Err(format!(
+                    "OpenSCManager failed (admin required): win32 {}",
+                    last_err()
+                ));
+            }
+            let svc = win::CreateServiceW(
+                mgr,
+                name_w.as_ptr(),
+                name_w.as_ptr(),
+                SERVICE_ALL_ACCESS,
+                SERVICE_KERNEL_DRIVER,
+                SERVICE_DEMAND_START,
+                SERVICE_ERROR_NORMAL,
+                path_w.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+            );
+            if svc.is_null() {
+                let err = last_err();
+                win::CloseServiceHandle(mgr);
+                return Err(format!("ThrottleStop CreateService failed: win32 {err}"));
+            }
+            if win::StartServiceW(svc, 0, ptr::null()) == 0 {
+                let err = last_err();
+                win::DeleteService(svc);
+                win::CloseServiceHandle(svc);
+                win::CloseServiceHandle(mgr);
+                return Err(match err {
+                    577 => "ThrottleStop StartService failed: win32 577 (ERROR_INVALID_IMAGE_HASH) - signature rejected by policy".to_string(),
+                    1275 => "ThrottleStop StartService failed: win32 1275 (driver blocked) - Microsoft vulnerable-driver blocklist or EDR policy".to_string(),
+                    1084 => "ThrottleStop StartService failed: win32 1084 (safe mode) - the fallback is not staged for Safe Mode; run it from normal mode".to_string(),
+                    _ => format!("ThrottleStop StartService failed: win32 {err}"),
+                });
+            }
+            win::CloseServiceHandle(svc);
+            win::CloseServiceHandle(mgr);
+        }
+        Ok(())
+    }
+
+    fn open_device() -> Result<win::Handle, String> {
+        let mut errors = Vec::new();
+        for path in DEVICE_PATHS {
+            let w = wide(path);
+            let h = unsafe {
+                win::CreateFileW(
+                    w.as_ptr(),
+                    GENERIC_RW,
+                    3,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    ptr::null(),
+                )
+            };
+            if h as isize != -1 {
+                return Ok(h);
+            }
+            errors.push(format!("{path}: win32 {}", last_err()));
+        }
+        Err(format!(
+            "ThrottleStop service started but no device opened ({})",
+            errors.join("; ")
+        ))
+    }
+
+    pub fn ensure() -> Result<ThrottleStop, String> {
+        let bytes = load_embedded()?;
+        println!(
+            "ThrottleStop driver: embedded ({} B, SHA-256 pinned)",
+            bytes.len()
+        );
+        // Arm cleanup before the first SCM touch: a failure between here and
+        // the open still leaves no service/temp copy behind. The parent flag
+        // makes main() run the shared cleanup on every early return too.
+        TOUCHED.store(true, Ordering::Relaxed);
+        DRIVER_TOUCHED.store(true, std::sync::atomic::Ordering::Relaxed);
+        cleanup();
+        deploy(bytes)?;
+        let handle = open_device()?;
+        println!("ThrottleStop transport ready - one physical-address IOCTL per dword (no mapping)");
+        Ok(ThrottleStop { handle })
+    }
+}
+
+// ---------------------------------------------------------------- transport selection
+
+/// One transport per build, exactly like the pmxdrv-only binary: the default
+/// build deploys the embedded pmxdrv, the `throttlestop` feature build deploys
+/// the embedded ThrottleStop copy. No selector flags.
+fn ensure_driver() -> Result<Box<dyn Phys>, String> {
+    // Tier-2 refusal sits before every transport: an already-running kernel
+    // mapping of the same ECAM would take the same read into the same
+    // bugcheck, so the fallback is no safer than pmxdrv here.
+    if secure_pci_armed() {
+        return Err(SECURE_PCI_REFUSAL.to_string());
+    }
+    #[cfg(feature = "throttlestop")]
+    {
+        ts::ensure().map(|d| Box::new(d) as Box<dyn Phys>)
+    }
+    #[cfg(not(feature = "throttlestop"))]
+    {
+        ensure_pmx().map(|d| Box::new(d) as Box<dyn Phys>)
+    }
+}
+
 // ---------------------------------------------------------------- safe mode staging
 
 /// Safe mode starts only what is whitelisted under
@@ -2727,6 +3208,25 @@ fn ensure_driver() -> Result<PmxDrv, String> {
 const SAFEBOOT_BASE: &str = r"SYSTEM\CurrentControlSet\Control\SafeBoot";
 const SAFEBOOT_MODES: [&str; 2] = ["Minimal", "Network"];
 
+/// The driver service this build deploys. The SafeBoot whitelist is keyed by
+/// that exact name, so the feature build stages `SSDIAG_TS` and the default
+/// build stages `SSDIAG_PMXDRV` - both are invoked with the same `--safeboot-arm`.
+#[cfg(feature = "throttlestop")]
+const ACTIVE_SERVICE_NAME: &str = ts::SERVICE_NAME;
+#[cfg(not(feature = "throttlestop"))]
+const ACTIVE_SERVICE_NAME: &str = SERVICE_NAME;
+
+/// Every service name this tool has ever used; disarm cleans all of them so a
+/// machine armed with the other build is not left with residue.
+fn known_service_names() -> Vec<&'static str> {
+    let mut names = vec![ACTIVE_SERVICE_NAME];
+    #[cfg(feature = "throttlestop")]
+    names.push(SERVICE_NAME);
+    #[cfg(not(feature = "throttlestop"))]
+    names.push("SSDIAG_TS");
+    names
+}
+
 /// Legacy (0.6.11) staged copy home - arm no longer writes there; only the
 /// disarm path (and a cleanup sweep in arm) still look, so a state armed by
 /// an older build gets fully removed instead of outliving its purpose.
@@ -2738,14 +3238,25 @@ fn armed_sys_path() -> std::path::PathBuf {
 }
 
 fn safeboot_key_path(mode: &str) -> String {
-    format!(r"{SAFEBOOT_BASE}\{mode}\{SERVICE_NAME}")
+    format!(r"{SAFEBOOT_BASE}\{mode}\{ACTIVE_SERVICE_NAME}")
 }
 
-/// True when the Minimal whitelist entry reads back as "Service".
+fn safeboot_key_path_for(mode: &str, name: &str) -> String {
+    format!(r"{SAFEBOOT_BASE}\{mode}\{name}")
+}
+
+/// True when the Minimal whitelist entry for any known service reads back as
+/// "Service".
 fn safeboot_armed() -> bool {
-    reg_value_string(HKEY_LOCAL_MACHINE, &safeboot_key_path("Minimal"), ptr::null())
+    known_service_names().iter().any(|name| {
+        reg_value_string(
+            HKEY_LOCAL_MACHINE,
+            &safeboot_key_path_for("Minimal", name),
+            ptr::null(),
+        )
         .map(|v| v == "Service")
         .unwrap_or(false)
+    })
 }
 
 /// One string value via RegGetValueW; value name NULL reads the default.
@@ -2808,15 +3319,17 @@ fn stage_safeboot_key(mode: &str) -> Result<(), String> {
 }
 
 fn remove_safeboot_keys() -> Result<(), String> {
-    for mode in SAFEBOOT_MODES {
-        let path = safeboot_key_path(mode);
-        let sub_w = wide(&path);
-        let cr = unsafe { reg::RegDeleteTreeW(HKEY_LOCAL_MACHINE, sub_w.as_ptr()) };
-        if cr != 0 && cr != ERROR_FILE_NOT_FOUND as i32 && cr != ERROR_PATH_NOT_FOUND as i32 {
-            return Err(format!("RegDeleteTree {path} failed: win32 {cr}"));
-        }
-        if reg_value_string(HKEY_LOCAL_MACHINE, &path, ptr::null()).is_some() {
-            return Err(format!("{path} still readable after delete"));
+    for name in known_service_names() {
+        for mode in SAFEBOOT_MODES {
+            let path = safeboot_key_path_for(mode, name);
+            let sub_w = wide(&path);
+            let cr = unsafe { reg::RegDeleteTreeW(HKEY_LOCAL_MACHINE, sub_w.as_ptr()) };
+            if cr != 0 && cr != ERROR_FILE_NOT_FOUND as i32 && cr != ERROR_PATH_NOT_FOUND as i32 {
+                return Err(format!("RegDeleteTree {path} failed: win32 {cr}"));
+            }
+            if reg_value_string(HKEY_LOCAL_MACHINE, &path, ptr::null()).is_some() {
+                return Err(format!("{path} still readable after delete"));
+            }
         }
     }
     Ok(())
@@ -2877,7 +3390,7 @@ fn safeboot_arm() -> i32 {
     // proof round: the exact path a safe-mode run takes (temp extract ->
     // create service -> start -> device), so the user does not spend a
     // safe-mode boot on a vehicle this machine would refuse anyway
-    println!("proof round: deploy -> start -> \\\\.\\PMXDRV (temp layout; removed on exit)");
+    println!("proof round: deploy -> start -> the {ACTIVE_SERVICE_NAME} device (temp layout; removed on exit)");
     let mut start_ok = true;
     match ensure_driver() {
         Ok(_) => println!("proof: driver started and the device opened (vehicle works on this machine)"),
@@ -2923,27 +3436,33 @@ fn safeboot_disarm() -> i32 {
             eprintln!("OpenSCManager failed (admin required): win32 {}", last_err());
             return 2;
         }
-        let name_w = wide(SERVICE_NAME);
-        let svc = win::OpenServiceW(mgr, name_w.as_ptr(), SERVICE_ALL_ACCESS);
-        if !svc.is_null() {
-            let _ = service_stop_and_wait(svc);
-            win::DeleteService(svc);
-            win::CloseServiceHandle(svc);
-            std::thread::sleep(std::time::Duration::from_millis(300));
+        let mut deleted: Vec<&'static str> = Vec::new();
+        for name in known_service_names() {
+            let name_w = wide(name);
+            let svc = win::OpenServiceW(mgr, name_w.as_ptr(), SERVICE_ALL_ACCESS);
+            if !svc.is_null() {
+                let _ = service_stop_and_wait(svc);
+                win::DeleteService(svc);
+                win::CloseServiceHandle(svc);
+                deleted.push(name);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
         }
         win::CloseServiceHandle(mgr);
-        let gone = win::OpenServiceW(
-            win::OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CREATE_SERVICE),
-            name_w.as_ptr(),
-            SERVICE_ALL_ACCESS,
-        );
-        // read back through a fresh handle: the service must now not open
-        if !gone.is_null() {
-            eprintln!("service still opens after DeleteService - disarm incomplete");
-            win::CloseServiceHandle(gone);
-            rc = 1;
-        } else {
-            println!("service: SSDIAG_PMXDRV removed (readback: no longer opens)");
+        // read back through fresh handles: each deleted service must now not open
+        for name in deleted {
+            let name_w = wide(name);
+            let probe_mgr =
+                win::OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CREATE_SERVICE);
+            let gone = win::OpenServiceW(probe_mgr, name_w.as_ptr(), SERVICE_ALL_ACCESS);
+            if !gone.is_null() {
+                eprintln!("service {name} still opens after DeleteService - disarm incomplete");
+                win::CloseServiceHandle(gone);
+                rc = 1;
+            } else {
+                println!("service: {name} removed (readback: no longer opens)");
+            }
+            win::CloseServiceHandle(probe_mgr);
         }
     }
     let sys_path = armed_sys_path();
@@ -3319,7 +3838,7 @@ fn mcfg_base_for(bus: u32) -> Option<u64> {
 /// the verdict). Corrupts at most 8 bytes of driver-managed VRAM for
 /// microseconds (restore-verified); a TDR during the window is the same
 /// recovery as any GPU fault (disable-enable / reboot).
-fn bar1_scan_write(drv: &PmxDrv, instance: &str, bdf: Option<(u32, u32, u32)>) {
+fn bar1_scan_write(drv: &dyn Phys, instance: &str, bdf: Option<(u32, u32, u32)>) {
     let Some(did) = dev_id_from(instance) else {
         println!("BAR1-SCAN-W: no DEV_ in DeviceID - skipped");
         return;
@@ -3333,44 +3852,40 @@ fn bar1_scan_write(drv: &PmxDrv, instance: &str, bdf: Option<(u32, u32, u32)>) {
         return;
     };
     let ecam = mcfg + ((bus as u64) << 20) + ((dev as u64) << 15) + ((func as u64) << 12);
-    let va = match drv.map_physical(ecam, 1) {
-        Ok(va) => va,
+    let win = match drv.map_physical(ecam, 1) {
+        Ok(win) => win,
         Err(e) => {
             println!("BAR1-SCAN-W: ECAM map failed ({e}) - skipped");
             return;
         }
     };
-    let base = va as *const u8;
-    let rd = |off: u32| unsafe { (base.add(off as usize) as *const u32).read_volatile() };
+    let rd = |off: u32| win.read32(off);
     let idword = rd(0);
     if (idword & 0xffff) != 0x10de || ((idword >> 16) & 0xffff) != did as u32 {
         println!("BAR1-SCAN-W: ECAM page mismatch - skipped");
-        drv.unmap_physical(va);
         return;
     }
     let lo = rd(0x14);
     let hi = rd(0x18);
     let ctl = rd(0xbc0);
     let idx = (ctl >> 8) & 0x3f;
-    drv.unmap_physical(va);
+    drop(win);
     let bar1 = (((hi as u64) << 32) | (lo as u64 & 0xffff_fff0)) & !0xf;
     println!("BAR1-SCAN-W: BAR1 base {bar1:#x}, aperture {} MiB (size_idx {idx}) - LIVE-GPU write-differentiate, 4 points x (read/flip/readback/restore/confirm)", 1u64 << idx);
     let points_mib: [u64; 4] = [1024, 8192, 16384, 31744];
     let mut flipped: Vec<(u64, u32)> = Vec::new();
     for &mib in &points_mib {
         let probe_pa = bar1 + (mib << 20) + 0x800;
-        let Ok(pva) = drv.map_physical(probe_pa, 1) else {
+        let Ok(pwin) = drv.map_physical(probe_pa, 1) else {
             println!("BAR1-SCAN-W: +{mib:5} MiB: map failed");
             continue;
         };
-        let p = pva as *mut u32;
-        let orig = unsafe { p.read_volatile() };
+        let orig = pwin.read32(0);
         let flip = !orig;
-        unsafe { p.write_volatile(flip) };
-        let rb = unsafe { p.read_volatile() };
-        unsafe { p.write_volatile(orig) };
-        let back = unsafe { p.read_volatile() };
-        drv.unmap_physical(pva);
+        pwin.write32(0, flip);
+        let rb = pwin.read32(0);
+        pwin.write32(0, orig);
+        let back = pwin.read32(0);
         let stuck = rb == flip;
         let restored = back == orig;
         println!(
@@ -3395,7 +3910,7 @@ fn bar1_scan_write(drv: &PmxDrv, instance: &str, bdf: Option<(u32, u32, u32)>) {
     }
 }
 
-fn bar1_scan_probe(drv: &PmxDrv, instance: &str, bdf: Option<(u32, u32, u32)>) {
+fn bar1_scan_probe(drv: &dyn Phys, instance: &str, bdf: Option<(u32, u32, u32)>) {
     let Some(did) = dev_id_from(instance) else {
         println!("BAR1-SCAN: no DEV_ in DeviceID - skipped");
         return;
@@ -3409,20 +3924,18 @@ fn bar1_scan_probe(drv: &PmxDrv, instance: &str, bdf: Option<(u32, u32, u32)>) {
         return;
     };
     let ecam = mcfg + ((bus as u64) << 20) + ((dev as u64) << 15) + ((func as u64) << 12);
-    let va = match drv.map_physical(ecam, 1) {
-        Ok(va) => va,
+    let win = match drv.map_physical(ecam, 1) {
+        Ok(win) => win,
         Err(e) => {
             println!("BAR1-SCAN: ECAM map failed ({e}) - skipped");
             return;
         }
     };
-    let base = va as *const u8;
-    let rd = |off: u32| unsafe { (base.add(off as usize) as *const u32).read_volatile() };
+    let rd = |off: u32| win.read32(off);
     let idword = rd(0);
     let (vid, cdid) = (idword & 0xffff, (idword >> 16) & 0xffff);
     if vid != 0x10de || cdid != did as u32 {
         println!("BAR1-SCAN: ECAM page reads {vid:04x}:{cdid:04x}, expected 10de:{did:04X} - skipped");
-        drv.unmap_physical(va);
         return;
     }
     let ctl = rd(0xbc0);
@@ -3434,7 +3947,7 @@ fn bar1_scan_probe(drv: &PmxDrv, instance: &str, bdf: Option<(u32, u32, u32)>) {
     println!("BAR1-SCAN: config 0x610 override = {:#010x} (cleared by driver init if not 0x?c80)", rd(0x610));
     let lo = rd(0x14);
     let hi = rd(0x18);
-    drv.unmap_physical(va);
+    drop(win);
     let bar1 = (((hi as u64) << 32) | (lo as u64 & 0xffff_fff0)) & !0xf;
     println!("BAR1-SCAN: BAR1 base = {bar1:#x} (cfg 0x14={lo:#010x} 0x18={hi:#010x})");
     if bar1 == 0 {
@@ -3447,18 +3960,16 @@ fn bar1_scan_probe(drv: &PmxDrv, instance: &str, bdf: Option<(u32, u32, u32)>) {
     println!("BAR1-SCAN: content samples below are NON-AUTHORITATIVE for decode: all-ff may be unwritten VRAM (ff content), and reads beyond the aperture may alias (address bits truncated, aperture repeats) or return non-ff abort data. The control 0xbc0 readback above is the authoritative aperture.");
     for &mib in &offs_mib {
         let probe_pa = bar1 + (mib << 20);
-        let Ok(pva) = drv.map_physical(probe_pa, 1) else {
+        let Ok(pwin) = drv.map_physical(probe_pa, 1) else {
             println!("BAR1-SCAN: +{mib:5} MiB: map failed");
             continue;
         };
-        let p = pva as *const u32;
         let mut ff = 0usize;
         for i in 0..16 {
-            if unsafe { p.add(i).read_volatile() } == 0xffff_ffff {
+            if pwin.read32(i * 4) == 0xffff_ffff {
                 ff += 1;
             }
         }
-        drv.unmap_physical(pva);
         let in_aperture = mib < aperture_mib;
         let zone = if in_aperture { "inside" } else { "beyond" };
         let verdict = if ff == 16 { "content=ff (unwritten VRAM or undecoded - ambiguous)" } else if ff == 0 { "content non-ff (aliasing/abort data possible beyond aperture - not decode proof)" } else { "mixed content" };
@@ -3477,7 +3988,7 @@ fn bar1_scan_probe(drv: &PmxDrv, instance: &str, bdf: Option<(u32, u32, u32)>) {
 /// loader's corrected decode (eb2bff5): {CAP, CTRL} pairs at +4/+8, count in
 /// first CTRL[7:5], per-pair CTRL[2:0] index / CTRL[12:8] size (1 MiB << n),
 /// CAP = supported-sizes bitmap (raw bit n = 2^n MB).
-fn print_config_rebar(drv: &PmxDrv, instance: &str, bdf: Option<(u32, u32, u32)>) {
+fn print_config_rebar(drv: &dyn Phys, instance: &str, bdf: Option<(u32, u32, u32)>) {
     let Some(did) = dev_id_from(instance) else {
         println!("config-space ReBAR: no DEV_ in DeviceID - skipped");
         return;
@@ -3493,22 +4004,20 @@ fn print_config_rebar(drv: &PmxDrv, instance: &str, bdf: Option<(u32, u32, u32)>
         return;
     };
     let ecam = mcfg + ((bus as u64) << 20) + ((dev as u64) << 15) + ((func as u64) << 12);
-    let va = match drv.map_physical(ecam, 1) {
-        Ok(va) => va,
+    let win = match drv.map_physical(ecam, 1) {
+        Ok(win) => win,
         Err(e) => {
             println!("config-space ReBAR: ECAM map failed ({e}) - skipped");
             return;
         }
     };
-    let base = va as *const u8;
-    let rd = |off: u32| unsafe { (base.add(off as usize) as *const u32).read_volatile() };
+    let rd = |off: u32| win.read32(off);
     let idword = rd(0);
     let (vid, cdid) = (idword & 0xffff, (idword >> 16) & 0xffff);
     if vid != 0x10de || cdid != did as u32 {
         println!(
             "config-space ReBAR: ECAM page reads {vid:04x}:{cdid:04x}, expected 10de:{did:04X} - bdf mismatch, skipped"
         );
-        drv.unmap_physical(va);
         return;
     }
     let mut off: u32 = 0x100;
@@ -3653,7 +4162,7 @@ LnkCap max {} x{mlw}{} | LnkSta {} x{nlw}{downgrade} | LnkCap2 [{speeds}] | LnkC
     } else {
         println!("config-space link caps: no PCIe capability (0x10) found in the chain - skipped");
     }
-    drv.unmap_physical(va);
+    drop(win);
 }
 
 /// PCIe speed nibble -> human name (LnkCap[3:0] / LnkSta[3:0] / LnkCtl2[3:0]
@@ -3687,19 +4196,17 @@ fn cm_device_id(devinst: u32) -> Option<String> {
 /// PMCSR of one function as (raw, PowerState) - None when the config page is
 /// unreadable or the chain carries no PM capability. `did` of None skips the
 /// DeviceID check (bridges: the vendor ID alone identifies a real function).
-fn read_pmcsr(drv: &PmxDrv, (bus, dev, func): (u32, u32, u32), did: Option<u16>) -> Option<(u32, u32)> {
+fn read_pmcsr(drv: &dyn Phys, (bus, dev, func): (u32, u32, u32), did: Option<u16>) -> Option<(u32, u32)> {
     let mcfg = mcfg_base_for(bus)?;
     let ecam = mcfg + ((bus as u64) << 20) + ((dev as u64) << 15) + ((func as u64) << 12);
-    let va = drv.map_physical(ecam, 1).ok()?;
-    let base = va as *const u8;
-    let rd = |off: u32| unsafe { (base.add(off as usize) as *const u32).read_volatile() };
+    let win = drv.map_physical(ecam, 1).ok()?;
+    let rd = |off: u32| win.read32(off);
     let idw = rd(0);
     let real = match did {
         Some(d) => idw & 0xffff == 0x10de && (idw >> 16) as u16 == d,
         None => (idw & 0xffff) != 0xffff && (idw & 0xffff) != 0,
     };
     if !real {
-        drv.unmap_physical(va);
         return None;
     }
     let mut p = (rd(0x34) & 0xfc) as u32;
@@ -3721,7 +4228,6 @@ fn read_pmcsr(drv: &PmxDrv, (bus, dev, func): (u32, u32, u32), did: Option<u16>)
         }
         p = (hdr >> 8) & 0xfc;
     }
-    drv.unmap_physical(va);
     out
 }
 
@@ -3741,7 +4247,7 @@ fn dstate(s: u32) -> &'static str {
 /// costs the unlock with no register write at all - and the same path is a
 /// candidate for a card "vanishing" (#165). The PowerState bits [1:0] are
 /// R/W, but nothing here writes them.
-fn print_power_state(drv: &PmxDrv, devinst: u32, instance: &str, bdf: Option<(u32, u32, u32)>) {
+fn print_power_state(drv: &dyn Phys, devinst: u32, instance: &str, bdf: Option<(u32, u32, u32)>) {
     let card = match (dev_id_from(instance), bdf) {
         (Some(did), Some(bdf)) => read_pmcsr(drv, bdf, Some(did)),
         _ => None,
@@ -4265,6 +4771,45 @@ fn l2_pack_fbp(nibs: &[u32]) -> Vec<u32> {
         .collect()
 }
 
+/// #237 round 12 (JeusChrit, `MemorySystem +0x940`): the per-FBP slot
+/// nibbles are NOT `LTC[2f+1]<<4 | LTC[2f]` - a single active-LTC index K
+/// walks the FBPs and advances only on ENABLED bits of `LTC_FBP[fbp]`
+/// (0x820d70+4f); a disabled slot contributes nibble 0xf and consumes no
+/// LTC. The 4050L half-FBP capture (LTC_FBP=[0x02,0x00,0x03,0x03,0x03,0x03],
+/// LTC[0..2] clean) predicts 0xf0/0x00/0xff/... - matching cand=eff where
+/// the old fixed-index form printed `pred=0x00 !=pack(0xf0)` and `n/a` on
+/// absent FBPs. `None` per FBP when an enabled slot's LTC read is badf (or
+/// LTC_FBP itself is unreadable).
+fn l2_pred_fbps(ltc_fbp: &[u32; 6], ltc_nibble: &dyn Fn(u32) -> Option<u32>) -> [Option<u32>; 6] {
+    let mut k = 0u32;
+    let mut out = [None; 6];
+    for (f, &fbp) in ltc_fbp.iter().enumerate() {
+        if badf_bucket(fbp).is_some() {
+            continue;
+        }
+        let mut nibs = [0xfu32; 2];
+        let mut ok = true;
+        for j in 0..2u32 {
+            if (fbp >> j) & 1 == 0 {
+                match ltc_nibble(k) {
+                    Some(n) => {
+                        nibs[j as usize] = n;
+                        k += 1;
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok {
+            out[f] = Some(l2_pack_fbp(&nibs)[0]);
+        }
+    }
+    out
+}
+
 /// Turing mirror probe (open-questions #13 Turing arm + reading-notes §10).
 /// TU104 field data (#187) put the option-status bank at 0x021xxx
 /// (-0x7FF000 from the GA10x/GA100 layout) and derived the controller words
@@ -4600,6 +5145,9 @@ fn decode_ss(v: u32, width: u32) -> String {
 }
 
 fn dump_debug(rd: &dyn Fn(u32) -> u32, fam: &str) {
+    // PMC_BOOT_0 (BAR0 offset 0) gates the GA100-only read-only verdicts.
+    let die_id = (rd(0) >> 20) & 0xfff;
+    let mut ga100_probe: Vec<(&str, u32)> = Vec::new();
     println!("--- core/debug block ---");
     for (name, off) in CORE_ROWS {
         let v = rd(off);
@@ -4797,6 +5345,9 @@ fn dump_debug(rd: &dyn Fn(u32) -> u32, fam: &str) {
     ] {
         for (name, off) in regs {
             let v = rd(*off);
+            if die_id == 0x170 && (label == "fusectl" || label == "sec-alias") {
+                ga100_probe.push((*name, v));
+            }
             let note = if name.ends_with("PLM") {
                 format!("{}", paint_plm(v))
             } else {
@@ -4823,6 +5374,9 @@ fn dump_debug(rd: &dyn Fn(u32) -> u32, fam: &str) {
             };
             println!("  {label:<10} {name:<26} {}= {}{note}{ada_note}", off_h(*off), hx32(v));
         }
+    }
+    if fam == "ampere" && die_id == 0x170 {
+        goldilocks_verdict(&ga100_probe);
     }
     // STATUS_OPT arrays, 8 dwords per line, badf-bucketed inline (GA100_SM
     // bank idiom). The whole block is the per-die existence answer.
@@ -4895,32 +5449,40 @@ fn dump_debug(rd: &dyn Fn(u32) -> u32, fam: &str) {
         // #237 round 4: the per-FBP L2 arrays on Ada + the packing identity.
         // cand 0x821200+4f = OPT_ROP_L2_DISABLE_FBP (stage-1 fuse), sw
         // 0x822080+4f = CTRL_OPT_ROP_L2_FBP (RPR 37-42, OBJFUSE +0x228), eff
-        // 0x822900+4f = STATUS_OPT_ROP_L2_FBP (OBJFUSE +0x270); pred =
-        // (LTC[2f+1]<<4)|LTC[2f] from the LTS_L2SLICE face below - the 4090
+        // 0x822900+4f = STATUS_OPT_ROP_L2_FBP (OBJFUSE +0x270); the 4090
         // capture predicts 0x81/0x42/0x24/0x18/0x81/0x42 for cand+eff.
-        println!("  L2_FBP (fbp=0..5; cand 0x821200+4f / sw 0x822080+4f / eff 0x822900+4f; pred=(LTC[2f+1]<<4)|LTC[2f])");
+        // Round-12 pred (JeusChrit, MemorySystem +0x940): a single active-LTC
+        // index K walks the FBPs and advances only on ENABLED bits of
+        // LTC_FBP[fbp] (0x820d70+4f); a disabled slot contributes nibble 0xf
+        // and consumes no LTC - the 4050L half-FBP capture predicts 0xf0
+        // where the old fixed-index form printed !=pack(0xf0).
+        let mut ltc_fbp = [0u32; 6];
+        for (f, w) in ltc_fbp.iter_mut().enumerate() {
+            *w = rd(GA100_LTC_FBP_STATUS_BASE + f as u32 * 4);
+        }
+        let preds = l2_pred_fbps(&ltc_fbp, &|k| {
+            let v = rd(LTS_LTC0_SLICE + k * LTS_LTC_STRIDE);
+            if badf_bucket(v).is_none() { Some(lts_disable_nibble(v)) } else { None }
+        });
+        println!("  L2_FBP (fbp=0..5; cand 0x821200+4f / sw 0x822080+4f / eff 0x822900+4f; pred = active-LTC walk over LTC_FBP enable bits, disabled slot nibble 0xf)");
         for f in 0..6u32 {
             let (c, s, e) = (
                 rd(AD10X_L2_CAND_FBP + f * 4),
                 rd(AD10X_L2_SW_FBP + f * 4),
                 rd(AD10X_L2_EFF_FBP + f * 4),
             );
-            let (lo, hi) = (
-                rd(LTS_LTC0_SLICE + (2 * f) * LTS_LTC_STRIDE),
-                rd(LTS_LTC0_SLICE + (2 * f + 1) * LTS_LTC_STRIDE),
-            );
-            let (pred_s, marks) = if badf_bucket(lo).is_none() && badf_bucket(hi).is_none() {
-                let p = l2_pack_fbp(&[lts_disable_nibble(lo), lts_disable_nibble(hi)])[0];
-                let mut m = String::new();
-                for (nm, w) in [("cand", c), ("eff", e)] {
-                    if badf_bucket(w).is_none() {
-                        let tag = if w == p { "pack".to_string() } else { format!("!=pack({p:#04x})") };
-                        m.push_str(&format!(" {nm}={tag}"));
+            let (pred_s, marks) = match preds[f as usize] {
+                Some(p) => {
+                    let mut m = String::new();
+                    for (nm, w) in [("cand", c), ("eff", e)] {
+                        if badf_bucket(w).is_none() {
+                            let tag = if w == p { "pack".to_string() } else { format!("!=pack({p:#04x})") };
+                            m.push_str(&format!(" {nm}={tag}"));
+                        }
                     }
+                    (format!("{p:#04x}"), m)
                 }
-                (format!("{p:#04x}"), m)
-            } else {
-                ("n/a".to_string(), String::new())
+                None => ("n/a".to_string(), String::new()),
             };
             println!(
                 "    FBP[{f}] {} cand={} sw={} eff={} pred={pred_s}{marks}",
@@ -4930,6 +5492,15 @@ fn dump_debug(rd: &dyn Fn(u32) -> u32, fam: &str) {
                 cell_val(e)
             );
         }
+        // Round 12 (4050L capture): per-FBP slice-defect array immediately
+        // after the 0x821200 DISABLE_FBP words - 4050L FBP0 reads 0x20 (bit 5
+        // = slice 1 inside the half-FBP dead-LTC nibble bits[7:4]=0xf0);
+        // L2-clean parts (4090/4080/4070S/4060L) read all-zero.
+        print!("  L2_DEF_FBP 0x821220+4f (per-FBP slice-defect):");
+        for f in 0..8u32 {
+            print!(" {}", cell_val(rd(0x0082_1220 + f * 4)));
+        }
+        println!();
         // #237 round 6: OBJFUSE +0x248 companion words (0x557bd4 dispatch on
         // fbp) - swept so cut-L2 captures classify them (all 0 on the AD103
         // reference; nonzero on the 4090/3060 would make them the DEF-array
@@ -5233,6 +5804,106 @@ fn dump_debug(rd: &dyn Fn(u32) -> u32, fam: &str) {
     println!("  GR_TOPO_409604 {} = {} (byte3 GPC-slots {b3} / byte0 active-GPC {b0}; anchors 06030005/08040003/08040006)", off_h(0x0040_9604), hx32(gr));
 }
 
+/// GA100VFI's Goldilocks success criterion as a read-only conjunction over
+/// the words dump_debug already probes.  This states the glitch-state
+/// signature, not an unlock recipe: a met conjunction still needs readback
+/// after any write, and a stock card is expected to fail most checks.
+fn goldilocks_verdict(vals: &[(&str, u32)]) -> usize {
+    let get = |name: &str| {
+        vals.iter()
+            .find(|(n, _)| *n == name)
+            .map(|&(_, v)| v)
+    };
+    let hx = |v: Option<u32>| match v {
+        Some(v) => format!("{v:#010x}"),
+        None => "not captured".to_string(),
+    };
+    let mut nonzero = Vec::new();
+    let mut missing = Vec::new();
+    for (name, _) in &GA100_SEC_ALIAS_ROWS[..17] {
+        match get(name) {
+            Some(0) => {}
+            Some(v) => nonzero.push(format!("{name}={v:#010x}")),
+            None => missing.push(*name),
+        }
+    }
+    let aliases_ok = nonzero.is_empty() && missing.is_empty();
+    let aliases_detail = if !missing.is_empty() {
+        format!("not captured: {}", missing.join(","))
+    } else if !nonzero.is_empty() {
+        format!("nonzero: {}", nonzero.join(" "))
+    } else {
+        "all 17 read 0".to_string()
+    };
+    let plms = ["FUSEWDATA_PLM", "FUSECTRL_PLM", "FUSEOPT_PLM"];
+    let plm_ok = plms
+        .iter()
+        .all(|n| get(n).is_some_and(|v| decode_plm(v) == "OPEN"));
+    let plm_detail = plms
+        .iter()
+        .map(|n| format!("{n}={}", hx(get(n))))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let checks: [(&str, bool, String); 9] = [
+        (
+            "17 row0/1-derived aliases all zero",
+            aliases_ok,
+            aliases_detail,
+        ),
+        (
+            "FUSECTRL = IDLE (0xe0040000)",
+            get("FUSECTRL") == Some(0xe004_0000),
+            hx(get("FUSECTRL")),
+        ),
+        (
+            "CRC_STATUS = 0x55",
+            get("CRC_STATUS") == Some(0x55),
+            hx(get("CRC_STATUS")),
+        ),
+        (
+            "DSOV = 0",
+            get("DISABLE_SW_OVR_STAT") == Some(0),
+            hx(get("DISABLE_SW_OVR_STAT")),
+        ),
+        (
+            "SBFE = 0",
+            get("SECURED_BURN_FEAT_EN") == Some(0),
+            hx(get("SECURED_BURN_FEAT_EN")),
+        ),
+        (
+            "EFP = 1",
+            get("ENABLE_FUSE_PROG_STAT") == Some(1),
+            hx(get("ENABLE_FUSE_PROG_STAT")),
+        ),
+        (
+            "EN_SW_OVERRIDE = 1",
+            get("EN_SW_OVERRIDE") == Some(1),
+            hx(get("EN_SW_OVERRIDE")),
+        ),
+        ("three fuse PLMs OPEN", plm_ok, plm_detail),
+        (
+            "SECURE_FUSE_WDATA_WR_SECURE = 0",
+            get("SECURE_FUSE_WDATA_WR_SEC") == Some(0),
+            hx(get("SECURE_FUSE_WDATA_WR_SEC")),
+        ),
+    ];
+    let met = checks.iter().filter(|(_, ok, _)| *ok).count();
+    println!(
+        "  GOLDILOCKS read-only conjunction (GA100VFI signature): {met}/{} checks",
+        checks.len()
+    );
+    for (label, ok, detail) in &checks {
+        println!(
+            "    [{}] {label} ({detail})",
+            if *ok { green("ok") } else { red("--") }
+        );
+    }
+    println!(
+        "    note: this is the VFI glitch-state signature, not a write recipe; readback remains the only success criterion"
+    );
+    met
+}
+
 // ---------------------------------------------------------------- stage timing
 
 // Cumulative stage timing, the loader's issue#38 `[+ms]` convention: each
@@ -5391,7 +6062,7 @@ fn fuse_row_dump(
     wr: &dyn Fn(u32, u32),
     range: Option<(u32, u32)>,
     base: u32,
-) -> (Vec<(u32, u32)>, bool) {
+) -> (Vec<(u32, u32)>, bool, bool) {
     println!("--- FUSE ROW DUMP (WRITE MODE) - writes: FUSEADDR row numbers + FUSECTRL CMD_READ only; no programming command; address restored after ---");
     println!("  protocol: ga100-ff-tools read_rows (two passes, latch checks); a bound kernel driver is a concurrency risk - pass mismatches mark rows unreliable");
     println!("  controller base: {base:#010x} (block-relative registers)");
@@ -5402,7 +6073,7 @@ fn fuse_row_dump(
     let crc_readable = !(crc_word & 0xffff0000 == 0xbadf0000 || crc_word == 0xFFFF_FFFF);
     if let Err(e) = fuse_guard_ok(rd, base, crc_readable) {
         println!("  {} {e} - no writes performed", red("FUSEROWS ABORT:"));
-        return (Vec::new(), false);
+        return (Vec::new(), false, false);
     }
     if !crc_readable {
         println!(
@@ -5413,7 +6084,7 @@ fn fuse_row_dump(
     let saved = rd(fuse_addr(base));
     if saved & 0xffff0000 == 0xbadf0000 || saved == 0xFFFF_FFFF {
         println!("  {} FUSEADDR {saved:#010x} unreadable - no writes performed", red("FUSEROWS ABORT:"));
-        return (Vec::new(), false);
+        return (Vec::new(), false, false);
     }
     // IFF first: the per-die decoded bound is the sane pre-check for the
     // resting FUSEADDR - a hardcoded 512-row cap aborted Ada's 832-row
@@ -5427,7 +6098,7 @@ fn fuse_row_dump(
                 "  {} FUSEADDR {saved} outside the IFF domain 0..{last} - controller not in the expected state, no writes performed",
                 red("FUSEROWS ABORT:")
             );
-            return (Vec::new(), false);
+            return (Vec::new(), false, false);
         }
         match range {
             None => (0, last),
@@ -5456,15 +6127,15 @@ fn fuse_row_dump(
                 "  {} FUSEADDR {saved} outside the {FUSE_MAX_ROWS}-row address cap (IFF unreadable, no per-die bound) - controller not in the expected state, no writes performed",
                 red("FUSEROWS ABORT:")
             );
-            return (Vec::new(), false);
+            return (Vec::new(), false, false);
         }
         let Some((a, b)) = range else {
             println!("  {} IFF_RECORD {iff:#010x} unreadable and no explicit range given - pass --fuserows=A-B (capped at {FUSE_MAX_ROWS} rows); no writes performed", red("FUSEROWS ABORT:"));
-            return (Vec::new(), false);
+            return (Vec::new(), false, false);
         };
         if b >= FUSE_MAX_ROWS {
             println!("  {} range {a:#x}-{b:#x} exceeds the {FUSE_MAX_ROWS}-row address cap", red("FUSEROWS ABORT:"));
-            return (Vec::new(), false);
+            return (Vec::new(), false, false);
         }
         println!(
             "  {}: IFF_RECORD {iff:#010x} unreadable - row domain UNVERIFIED, dumping the requested {a:#x}..{b:#x}; out-of-domain rows read junk, not harm",
@@ -5553,6 +6224,7 @@ fn fuse_row_dump(
             );
         }
     }
+    let passes_match = complete && mismatches.is_empty();
     for (i, &v) in passes[0].iter().enumerate() {
         // IFF op-grammar annotation (issue #237 round 10): the pool words are
         // an op stream - op = w & 0x3f (0x3d = 2-word WRITE_IMM, 0x3c =
@@ -5561,15 +6233,15 @@ fn fuse_row_dump(
         // its role in the current op. Verified across five dies (AD102
         // reporter decode + AD107/GA106/TU106/TU117 archives): the CYA_0_DISG2
         // RMW is bit-identical on three, the PLM writes group per generation.
-        // One open rule: pool-boundary prologue words (AD107 0x2ff) - such
-        // heads print as bare words with no annotation.
+        // A partial --fuserows range can start mid-op; the walker resyncs at
+        // op heads, so a truncated first op prints bare until the next head.
         let ann = iff_op_annotate(&passes[0], i, v);
         match ann {
             Some(a) => println!("FUSEROW {:#x} = {}   {}", first + i as u32, hx32(v), a),
             None => println!("FUSEROW {:#x} = {}", first + i as u32, hx32(v)),
         }
     }
-    (passes[0].iter().enumerate().map(|(i, &v)| (first + i as u32, v)).collect(), complete)
+    (passes[0].iter().enumerate().map(|(i, &v)| (first + i as u32, v)).collect(), complete, passes_match)
 }
 
 /// Role of row `i` (value `v`) in the sequential IFF op stream `rows`.
@@ -5615,8 +6287,10 @@ fn iff_op_annotate(rows: &[u32], i: usize, v: u32) -> Option<String> {
     // decode claim.
     let tag = if op == 0x3d {
         match addr {
-            // PLM writes: the value operand is a classic permission word
-            0x0000e224 | 0x00021068 | 0x00118fec | 0x00118ffc => " (PLM)",
+            // PLM-class writes: the value operand is a classic permission
+            // word.  0x21068 is a PRI register-file address per
+            // docs/plm-and-rate-decode.md, so keep the tag a candidate.
+            0x0000e224 | 0x00021068 | 0x00118fec | 0x00118ffc => " (PRI/PLM candidate)",
             // GC6_AON pair, always <- 0 in the observed pools
             0x0011839c | 0x001183a0 => " (GC6_AON)",
             _ => "",
@@ -5629,6 +6303,108 @@ fn iff_op_annotate(rows: &[u32], i: usize, v: u32) -> Option<String> {
         }
     };
     Some(format!("[{} {:#010x}{}]", if op == 0x3d { "WRITE_IMM" } else { "RMW" }, addr, tag))
+}
+
+/// RIR-macro read (--rir, WRITE MODE, same class as --fuserows).
+///
+/// Ported from ga100-fuse-re/tools/fuse_rir_dump.py: set DEBUGCTRL.RWL
+/// (bit1) to route the fuse controller at the 8-row RIR macro, issue
+/// CMD_READ at FUSEADDR 0..7, then clear RWL and restore FUSEADDR.  The
+/// write set is FUSECTRL (cancel/CMD_READ), FUSEADDR (0..7, latch-checked),
+/// and DEBUGCTRL.RWL - no programming command, no FUSEWDATA write.
+///
+/// Validation is GA100-only: the 8x32-bit / 16x16-bit macro and the
+/// [15:2]=absolute bit address layout are verified on GA100 captures.
+/// Other dies share the fuse-controller IP; since 0.8.21 the read runs
+/// default-on for every die (owner decision, no gate), guarded by the
+/// latch/read-back checks below rather than by a die whitelist.
+/// Leaving RWL set can wedge the controller, so every exit path restores
+/// DEBUGCTRL and FUSEADDR, and success is only returned after both
+/// read-backs match the saved values.
+fn fuse_rir_read(
+    rd: &dyn Fn(u32) -> u32,
+    wr: &dyn Fn(u32, u32),
+    base: u32,
+) -> Result<Vec<(u32, u32)>, String> {
+    println!("--- RIR MACRO READ (WRITE MODE) - writes: FUSECTRL, FUSEADDR 0..7, DEBUGCTRL.RWL; no programming command ---");
+    let crc_word = rd(fuse_crc(base));
+    let crc_readable = !(crc_word & 0xffff_0000 == 0xbadf_0000 || crc_word == 0xFFFF_FFFF);
+    fuse_guard_ok(rd, base, crc_readable)?;
+    let dc0 = rd(fuse_debug(base));
+    let addr0 = rd(fuse_addr(base));
+    if addr0 & 0xffff_0000 == 0xbadf_0000 || addr0 == 0xFFFF_FFFF {
+        return Err(format!("FUSEADDR {addr0:#010x} unreadable - no RIR read performed"));
+    }
+    if addr0 >= FUSE_MAX_ROWS {
+        return Err(format!(
+            "FUSEADDR {addr0} outside the {FUSE_MAX_ROWS}-row address cap - controller not in the expected state"
+        ));
+    }
+    if dc0 & 0x2 != 0 {
+        // fuse_guard_ok already refuses unknown debug values, but keep the
+        // explicit check: RWL set at entry means someone left the RIR gate on.
+        return Err(format!(
+            "DEBUGCTRL {dc0:#010x} already has RWL set - refusing to stack a second RIR gate"
+        ));
+    }
+
+    struct Restore<'a> {
+        wr: &'a dyn Fn(u32, u32),
+        base: u32,
+        dc0: u32,
+        addr0: u32,
+    }
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            (self.wr)(fuse_debug(self.base), self.dc0);
+            (self.wr)(fuse_addr(self.base), self.addr0);
+        }
+    }
+
+    let mut out = Vec::with_capacity(8);
+    {
+        let _restore = Restore { wr, base, dc0, addr0 };
+        // Cancel any stale command, then route reads to the RIR macro.
+        wr(fuse_ctrl(base), 0);
+        fuse_wait_idle(rd, base)?;
+        wr(fuse_debug(base), dc0 | 0x2);
+        let latched = rd(fuse_debug(base));
+        if latched & 0x2 == 0 {
+            return Err(format!(
+                "DEBUGCTRL.RWL did not latch (reads {latched:#010x}) - RIR dump unavailable"
+            ));
+        }
+        for row in 0..8u32 {
+            wr(fuse_addr(base), row);
+            if rd(fuse_addr(base)) != row {
+                return Err(format!("FUSEADDR {row} did not latch during RIR read"));
+            }
+            wr(fuse_ctrl(base), FUSE_CMD_READ);
+            fuse_wait_idle(rd, base)?;
+            let v = rd(fuse_data(base));
+            if v & 0xffff_0000 == 0xbadf_0000 {
+                return Err(format!(
+                    "FUSEDATA row {row} reads {v:#010x} (PRI error) during RIR read"
+                ));
+            }
+            out.push((row, v)); // all-ones is a legal spent record
+        }
+    } // Restore::drop rewrites DEBUGCTRL and FUSEADDR
+
+    let dc1 = rd(fuse_debug(base));
+    if dc1 != dc0 {
+        return Err(format!(
+            "DEBUGCTRL did not restore: {dc0:#010x} -> {dc1:#010x} (RWL clear?)"
+        ));
+    }
+    let addr1 = rd(fuse_addr(base));
+    if addr1 != addr0 {
+        return Err(format!(
+            "FUSEADDR did not restore: {addr0:#010x} -> {addr1:#010x}"
+        ));
+    }
+    println!("  RIR OK: 8 rows read, DEBUGCTRL/FUSEADDR restored and verified");
+    Ok(out)
 }
 
 fn validate_prom_bit_flags(prom_bit: bool, reapply: bool, fuserows: bool, has_pokes: bool) -> Result<(), &'static str> {
@@ -5652,6 +6428,10 @@ fn run() -> i32 {
     let mut sb_disarm = false;
     let mut fuserows: Option<Option<(u32, u32)>> = None;
     let mut fuse_base: Option<u32> = None;
+    // 0.8.21: the RIR macro read is default-on with --fuserows (owner
+    // decision 2026-11-30 - "no gate").  --no-rir opts out; the old
+    // --rir/--rir-force spellings remain accepted for existing scripts.
+    let mut rir = true;
     let mut select: Option<String> = None;
     let mut args = std::env::args().skip(1);
     if std::env::var_os("SSDIAG_TIMING").is_some() {
@@ -5747,6 +6527,9 @@ fn run() -> i32 {
                 }
             }
             "--fuserows" => fuserows = Some(None),
+            // No-ops kept for old invocations: RIR is now default-on.
+            "--rir" | "--rir-force" => {}
+            "--no-rir" => rir = false,
             other if other.starts_with("--fuserows=") => {
                 let spec = &other["--fuserows=".len()..];
                 match parse_row_range(spec) {
@@ -5818,6 +6601,15 @@ OPTIONS:
                    Turing runs degraded: CRC_STATUS unreadable at PL0 (CRC
                    guard off, announced) and IFF unreadable (explicit
                    --fuserows=A-B required, capped at 512 rows)
+  --rir            default-on since 0.8.21 (kept as a no-op spelling):
+                   the 8-row RIR repair macro is read automatically with
+                   --fuserows via DEBUGCTRL.RWL, then the 16 slots decoded.
+                   Saves/restores DEBUGCTRL and FUSEADDR, verifies both;
+                   skipped after an aborted/disagreeing row dump
+  --no-rir         opt out of the default RIR read (keeps --fuserows purely
+                   on the row-dump write set)
+  --rir-force      no-op since 0.8.21 (the die gate was removed by owner
+                   decision; latch/restore checks still guard every row)
   --select <s>     only cards whose DeviceID contains <s> (multi-GPU)
   --safeboot-arm   stage the probe driver for Safe Mode: hash-checked copy
                    to %ProgramData%, persistent service, and SafeBoot
@@ -5872,12 +6664,12 @@ quirk); FEAT verdict where the cluster is mapped (Turing/Ampere/Ada/
 Blackwell). Blackwell GB20x maps to the same 0x823xxx bank, but only for
 reads: there is no GB20x SEC2 booter, so no transaction runs on it.
 
-DRIVER: pmxdrv.sys embedded (Intel-signed, hash-pinned), deployed as its
-own service on demand and stopped+deleted on every exit path.
+DRIVER: {driver}
 
 COLORS: auto on real consoles (VT), pipes/NO_COLOR degrade to plain,
 SSDIAG_COLOR=force pins on.",
-                    ver = env!("CARGO_PKG_VERSION")
+                    ver = env!("CARGO_PKG_VERSION"),
+                    driver = DRIVER_HELP
                 );
                 std::process::exit(0);
             }
@@ -5908,6 +6700,8 @@ SSDIAG_COLOR=force pins on.",
         eprintln!("--target-offset without a following --value (each offset needs exactly one value)");
         return 2;
     }
+    // RIR is default-on and only ever runs inside the --fuserows path, so a
+    // plain read-only invocation never touches the fuse controller.
     read_offsets.sort_unstable();
     read_offsets.dedup();
 
@@ -6037,6 +6831,7 @@ SSDIAG_COLOR=force pins on.",
         }
     };
     stage("driver ready");
+    println!("transport: {}", drv.transport_name());
 
     println!("{ } NVIDIA GPU function(s) discovered", gpus.len());
     if !pokes.is_empty() && gpus.len() > 1 && select.is_none() {
@@ -6057,7 +6852,7 @@ SSDIAG_COLOR=force pins on.",
         // issue #37): the decode is still programmed, so read BAR0 straight
         // from config space instead of giving up on the card.
         if g.ranges.is_empty() {
-            match bar0_from_config(&drv, &g.id, g.bdf) {
+            match bar0_from_config(drv.as_ref(), &g.id, g.bdf) {
                 Some(r) => {
                     println!("ranges: none in PnP - BAR0 recovered from config space");
                     g.ranges.push(r);
@@ -6071,16 +6866,16 @@ SSDIAG_COLOR=force pins on.",
         }
         // works even for a parked card (config space answers regardless of
         // D0/MEM decode) - hence before the BAR0 walk, not after
-        print_config_rebar(&drv, &g.id, g.bdf);
+        print_config_rebar(drv.as_ref(), &g.id, g.bdf);
         if bar1_scan {
-            bar1_scan_probe(&drv, &g.id, g.bdf);
+            bar1_scan_probe(drv.as_ref(), &g.id, g.bdf);
         }
         if bar1_scan_write_flag {
-            bar1_scan_write(&drv, &g.id, g.bdf);
+            bar1_scan_write(drv.as_ref(), &g.id, g.bdf);
         }
-        print_power_state(&drv, g.devinst, &g.id, g.bdf);
+        print_power_state(drv.as_ref(), g.devinst, &g.id, g.bdf);
         print_rtd3_key(&g.id, g.devinst);
-        let mut picked = walk_candidates(&drv, g);
+        let mut picked = walk_candidates(drv.as_ref(), g);
         // degenerate reads (GC6/GCOFF park, D3, MEM decode off) -> one NVAPI
         // driver-mediated wake, then a single re-walk
         if picked.as_ref().map_or(true, |(_, _, b)| *b == 0 || *b == 0xFFFF_FFFF) {
@@ -6089,9 +6884,9 @@ SSDIAG_COLOR=force pins on.",
                 Ok(_) => println!("NVAPI GC6 wake: all GPUs already D0"),
                 Err(e) => println!("NVAPI wake unavailable: {e}"),
             }
-            picked = walk_candidates(&drv, g);
+            picked = walk_candidates(drv.as_ref(), g);
         }
-        let Some((bar0, va, boot0)) = picked else {
+        let Some((bar0, win, boot0)) = picked else {
             println!("no candidate range decoded as an NVIDIA PMC - card skipped");
             rc = 1;
             continue;
@@ -6099,7 +6894,6 @@ SSDIAG_COLOR=force pins on.",
         println!("BAR0: {}", hxaddr(bar0));
 
         if boot0 == 0xFFFF_FFFF || boot0 == 0 {
-            drv.unmap_physical(va);
             println!(
                 "BAR0 reads {} - still degenerate after GC6 wake attempt: device D3 / MEM decode off / driver unbound; nothing to diagnose",
                 red(if boot0 == 0 { "all zeros" } else { "all ones" })
@@ -6108,7 +6902,6 @@ SSDIAG_COLOR=force pins on.",
             continue;
         }
 
-        let base = va as *const u8;
         // Host-side last-resort net: every table offset lives inside the
         // 16 MiB BAR0 aperture (PAGES=4096 in walk_candidates), so anything
         // at or past that bound is an arithmetic bug upstream - e.g. a
@@ -6118,18 +6911,8 @@ SSDIAG_COLOR=force pins on.",
         // Answer all-ones instead of touching the bus: a data point, not a
         // stalled host. The same net guards wr - an out-of-aperture write
         // would corrupt foreign physical pages.
-        let rd = |off: u32| unsafe {
-            if off >= 0x0100_0000 {
-                0xFFFF_FFFF
-            } else {
-                (base.add(off as usize) as *const u32).read_volatile()
-            }
-        };
-        let wr = |off: u32, v: u32| unsafe {
-            if off < 0x0100_0000 {
-                (base.add(off as usize) as *mut u32).write_volatile(v)
-            }
-        };
+        let rd = |off: u32| win.read32(off);
+        let wr = |off: u32, v: u32| win.write32(off, v);
 
         // SR-IOV VF shape (geforce-sriov / vfio-pci guests): the window serves
         // a synthetic chipset id on BOOT0 and hard-wired zeros on every other
@@ -6157,7 +6940,6 @@ SSDIAG_COLOR=force pins on.",
             if prom_bit {
                 dump_prom_bit(&rd);
             }
-            drv.unmap_physical(va);
             rc = 1;
             continue;
         };
@@ -6170,7 +6952,6 @@ SSDIAG_COLOR=force pins on.",
             if prom_bit {
                 dump_prom_bit(&rd);
             }
-            drv.unmap_physical(va);
             continue;
         }
         let get = |name: &str| regs.iter().find(|(n, _)| *n == name).unwrap().1;
@@ -6280,15 +7061,57 @@ SSDIAG_COLOR=force pins on.",
             // exactly to probe the second base).
             let base = fuse_base
                 .unwrap_or(if fam_name == "turing" { FUSE_BASE_TURING } else { FUSE_BASE_GA100_LAYOUT });
-            let (_rows, complete) = fuse_row_dump(&rd, &wr, range, base);
+            let die_id = (boot0 >> 20) & 0xfff;
+            let die = match fam_name {
+                "ampere" if die_id == 0x170 => fuse_decode::Die::Ga100,
+                "ampere" => fuse_decode::Die::Ga10x,
+                "ada" => fuse_decode::Die::Ada,
+                "turing" => fuse_decode::Die::Turing,
+                _ => fuse_decode::Die::Other,
+            };
+            let (rows, complete, passes_match) = fuse_row_dump(&rd, &wr, range, base);
             if !complete {
                 rc = 1;
             }
+            // RIR shares the fuse controller with the row dump.  An aborted
+            // dump or disagreeing passes means the controller/read path is
+            // not trustworthy: no second write class in the same session
+            // (constitution #2, no same-session retry after a STOP/anomaly).
+            let rir_rows = if rir {
+                if !complete {
+                    println!("{} row dump did not complete - RIR read SKIPPED (no second write class after an abort)", red("RIR SKIPPED:"));
+                    None
+                } else if !passes_match {
+                    println!("{} row-dump passes disagreed - RIR read SKIPPED (controller/read path unreliable)", red("RIR SKIPPED:"));
+                    None
+                } else {
+                    // Default-on on every die (0.8.21).  Geometry is
+                    // GA100-validated; the shared fuse-controller IP and the
+                    // latch/restore checks carry the other dies.
+                    match fuse_rir_read(&rd, &wr, base) {
+                        Ok(v) => Some(v),
+                        Err(e) => {
+                            println!("{} {e}", red("RIR ABORT:"));
+                            rc = 1;
+                            None
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+            let iff = rd(fuse_iff(base));
+            fuse_decode::report(&fuse_decode::Input {
+                rows: &rows,
+                iff,
+                die,
+                rir: rir_rows.as_deref(),
+                devid: dev_id_from(&g.id),
+            });
         }
         if prom_bit {
             dump_prom_bit(&rd);
         }
-        drv.unmap_physical(va);
     }
     stage("probe complete");
     rc
@@ -6784,31 +7607,27 @@ fn dump_prom_bit(rd: &dyn Fn(u32) -> u32) {
 /// space via ECAM and size it with the standard all-ones probe (restored
 /// immediately). Only reached for a known bdf and never on the normal path.
 /// Capped at 16 MiB - that is all `walk_candidates` maps anyway.
-fn bar0_from_config(drv: &PmxDrv, instance: &str, bdf: Option<(u32, u32, u32)>) -> Option<(u64, u64)> {
+fn bar0_from_config(drv: &dyn Phys, instance: &str, bdf: Option<(u32, u32, u32)>) -> Option<(u64, u64)> {
     let did = dev_id_from(instance)?;
     let (bus, dev, func) = bdf?;
     let mcfg = mcfg_base_for(bus)?;
     let ecam = mcfg + ((bus as u64) << 20) + ((dev as u64) << 15) + ((func as u64) << 12);
-    let va = drv.map_physical(ecam, 1).ok()?;
-    let p = va as *const u8;
-    let rd = |off: u32| unsafe { (p.add(off as usize) as *const u32).read_volatile() };
-    let wr = |off: u32, v: u32| unsafe { (p.add(off as usize) as *mut u32).write_volatile(v) };
+    let win = drv.map_physical(ecam, 1).ok()?;
+    let rd = |off: u32| win.read32(off);
+    let wr = |off: u32, v: u32| win.write32(off, v);
     let idw = rd(0);
     if idw & 0xffff != 0x10de || (idw >> 16) as u16 != did {
-        drv.unmap_physical(va);
         return None;
     }
     let lo = rd(0x10);
     let is64 = (lo >> 1) & 0x3 == 0x2;
     let hi = if is64 { rd(0x14) } else { 0 };
     if lo == 0 || lo == 0xFFFF_FFFF || lo & 0x1 != 0 {
-        drv.unmap_physical(va);
         return None; // unassigned or not a memory BAR
     }
     wr(0x10, 0xFFFF_FFFF);
     let mask = rd(0x10);
     wr(0x10, lo);
-    drv.unmap_physical(va);
     if mask == 0 || mask == 0xFFFF_FFFF {
         return None;
     }
@@ -6821,43 +7640,36 @@ fn bar0_from_config(drv: &PmxDrv, instance: &str, bdf: Option<(u32, u32, u32)>) 
     Some((base, base + size - 1))
 }
 
-fn walk_candidates(drv: &PmxDrv, g: &Gpu) -> Option<(u64, u64, u32)> {
-    let mut picked: Option<(u64, u64, u32)> = None; // (bar0, va, boot0)
+fn walk_candidates<'a>(drv: &'a dyn Phys, g: &Gpu) -> Option<(u64, PhysWindow<'a>, u32)> {
+    let mut picked: Option<(u64, PhysWindow<'a>, u32)> = None; // (bar0, window, boot0)
     for bar0 in g.bar0_candidates() {
         const PAGES: u32 = 4096; // 16 MiB BAR0
-        let va = match drv.map_physical(bar0, PAGES) {
+        let win = match drv.map_physical(bar0, PAGES) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("map BAR0@{bar0:#x} failed: {e}");
                 continue;
             }
         };
-        let boot0 = unsafe { ((va as *const u8).add(0) as *const u32).read_volatile() };
+        let boot0 = win.read32(0);
         if boot0 == 0xFFFF_FFFF || boot0 == 0 {
             if picked.is_none() {
-                picked = Some((bar0, va, boot0));
-            } else {
-                drv.unmap_physical(va);
+                picked = Some((bar0, win, boot0));
             }
             continue;
         }
         match family_of(boot0) {
             Some(_) => {
-                if let Some((_, old_va, _)) = picked {
-                    drv.unmap_physical(old_va);
-                }
-                picked = Some((bar0, va, boot0));
+                picked = Some((bar0, win, boot0));
                 break;
             }
             None => {
-                if let Some((_, old_va, old_b)) = picked {
-                    if old_b != 0 && old_b != 0xFFFF_FFFF {
-                        drv.unmap_physical(va);
+                if let Some((_, _, old_b)) = &picked {
+                    if *old_b != 0 && *old_b != 0xFFFF_FFFF {
                         continue;
                     }
-                    drv.unmap_physical(old_va);
                 }
-                picked = Some((bar0, va, boot0));
+                picked = Some((bar0, win, boot0));
             }
         }
     }
@@ -7089,6 +7901,35 @@ mod tests {
         assert_eq!(l2_pack_fbp(&nibs), vec![0x81, 0x42, 0x24, 0x18, 0x81, 0x42]);
         // and the single-pair form used by the live print face
         assert_eq!(l2_pack_fbp(&[lts_disable_nibble(0x0444), lts_disable_nibble(0x2044)])[0], 0x81);
+        // round 12: the full-die shape survives the active-LTC walk unchanged
+        // (all LTC_FBP bits enabled -> K walks 0..11 in order)
+        let nib = |k: u32| -> Option<u32> { Some(lts_disable_nibble(raw[k as usize])) };
+        assert_eq!(
+            l2_pred_fbps(&[0u32; 6], &nib),
+            [Some(0x81), Some(0x42), Some(0x24), Some(0x18), Some(0x81), Some(0x42)]
+        );
+    }
+
+    #[test]
+    fn l2_pred_walk_matches_4050l_half_fbp_capture() {
+        // #237 round 12 (RTX 4050 Laptop AD107 28e1, 96-bit/24MiB half-FBP):
+        // LTC_FBP=[0x02,0x00,0x03,0x03,0x03,0x03] (FBP0 upper LTC wafer-dead,
+        // FBPs 2-5 absent), LTCNT=3 all 4/4 slices -> the walk predicts
+        // 0xf0/0x00/0xff matching cand=eff; the old LTC[2f+1]<<4|LTC[2f]
+        // form printed pred=0x00 !=pack(0xf0) on FBP0 and n/a on absent FBPs.
+        let ltc_fbp = [0x02u32, 0x00, 0x03, 0x03, 0x03, 0x03];
+        let nib = |k: u32| -> Option<u32> { if k < 3 { Some(0) } else { None } };
+        let p = l2_pred_fbps(&ltc_fbp, &nib);
+        assert_eq!(p[0], Some(0xf0), "FBP0 slot1 disabled -> nibble 0xf, no LTC consumed");
+        assert_eq!(p[1], Some(0x00), "FBP1 slots consume LTC[1]/LTC[2]");
+        assert_eq!(p[2], Some(0xff), "absent FBP (both bits set) -> 0xff, no LTC consumed");
+        assert_eq!(p[5], Some(0xff));
+        // an enabled slot pointing at a badf/overflow LTC degrades that FBP
+        // to n/a without poisoning the walk's earlier entries
+        let nib2 = |k: u32| -> Option<u32> { if k < 2 { Some(0) } else { None } };
+        let p2 = l2_pred_fbps(&[0u32, 0u32, 0, 0, 0, 0], &nib2);
+        assert_eq!(p2[0], Some(0x00));
+        assert_eq!(p2[1], None);
     }
 
     #[test]
@@ -7206,8 +8047,9 @@ mod tests {
         let m = FuseMock::new(FUSE_BASE_GA100_LAYOUT, 8, 9, 1); // domain 0..=9, saved addr 8
         let rd = |off: u32| m.rd(off);
         let wr = |off: u32, v: u32| m.wr(off, v);
-        let (rows, complete) = fuse_row_dump(&rd, &wr, None, FUSE_BASE_GA100_LAYOUT);
+        let (rows, complete, passes_match) = fuse_row_dump(&rd, &wr, None, FUSE_BASE_GA100_LAYOUT);
         assert!(complete);
+        assert!(passes_match);
         assert_eq!(rows.len(), 10);
         assert_eq!(rows[3], (3, 0xAA00_0000 ^ 3));
         assert_eq!(m.cmd_read_writes(), 20); // 10 rows x 2 passes
@@ -7221,7 +8063,7 @@ mod tests {
         let m = FuseMock::new(FUSE_BASE_GA100_LAYOUT, 0, 0x33f, 1);
         let rd = |off: u32| m.rd(off);
         let wr = |off: u32, v: u32| m.wr(off, v);
-        let (rows, complete) = fuse_row_dump(&rd, &wr, Some((0x2ff, 0x303)), FUSE_BASE_GA100_LAYOUT);
+        let (rows, complete, _) = fuse_row_dump(&rd, &wr, Some((0x2ff, 0x303)), FUSE_BASE_GA100_LAYOUT);
         assert!(complete);
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].0, 0x2ff);
@@ -7235,23 +8077,26 @@ mod tests {
         m.mem.borrow_mut().insert(fuse_crc(FUSE_BASE_GA100_LAYOUT), 0x54); // guard breaks
         let rd = |off: u32| m.rd(off);
         let wr = |off: u32, v: u32| m.wr(off, v);
-        let (rows, complete) = fuse_row_dump(&rd, &wr, None, FUSE_BASE_GA100_LAYOUT);
+        let (rows, complete, _) = fuse_row_dump(&rd, &wr, None, FUSE_BASE_GA100_LAYOUT);
         assert!(!complete);
         assert!(rows.is_empty());
         assert_eq!(m.writes.borrow().len(), 0, "no write may precede the guards");
     }
 
     #[test]
-    fn fuserows_latch_failure_aborts_before_cmd_read() {
+    fn fuserows_latch_failure_aborts_after_row0_fake_pass() {
         let mut m = FuseMock::new(FUSE_BASE_GA100_LAYOUT, 8, 9, 1);
         m.latch_broken = true;
         let rd = |off: u32| m.rd(off);
         let wr = |off: u32, v: u32| m.wr(off, v);
-        let (rows, complete) = fuse_row_dump(&rd, &wr, None, FUSE_BASE_GA100_LAYOUT);
+        let (rows, complete, _) = fuse_row_dump(&rd, &wr, None, FUSE_BASE_GA100_LAYOUT);
         assert!(!complete);
-        assert!(rows.is_empty());
-        // Exactly one row-select attempt + one restore, zero CMD_READs.
-        assert_eq!(m.cmd_read_writes(), 0);
+        // 0.8.17 contract: row 0 is read despite the vacuous latch check
+        // (resting-0 makes the readback 0==0 regardless), one CMD_READ fires
+        // for it, then the row-1 latch failure aborts with the gathered
+        // prefix (exactly row 0) returned for the print.
+        assert_eq!(rows.len(), 1);
+        assert_eq!(m.cmd_read_writes(), 1);
         let writes = m.writes.borrow();
         assert_eq!(writes[0], (fuse_addr(FUSE_BASE_GA100_LAYOUT), 0));
         assert_eq!(*writes.last().unwrap(), (fuse_addr(FUSE_BASE_GA100_LAYOUT), 8));
@@ -7278,7 +8123,7 @@ mod tests {
         m.mem.borrow_mut().insert(fuse_debug(FUSE_BASE_GA100_LAYOUT), 0x0040_0000);
         let rd = |off: u32| m.rd(off);
         let wr = |off: u32, v: u32| m.wr(off, v);
-        let (rows, complete) = fuse_row_dump(&rd, &wr, None, FUSE_BASE_GA100_LAYOUT);
+        let (rows, complete, _) = fuse_row_dump(&rd, &wr, None, FUSE_BASE_GA100_LAYOUT);
         assert!(complete);
         assert_eq!(rows.len(), 10);
     }
@@ -7289,7 +8134,7 @@ mod tests {
         m.mem.borrow_mut().insert(fuse_debug(FUSE_BASE_GA100_LAYOUT), 0x1); // not 0, not the Ada constant
         let rd = |off: u32| m.rd(off);
         let wr = |off: u32, v: u32| m.wr(off, v);
-        let (rows, complete) = fuse_row_dump(&rd, &wr, None, FUSE_BASE_GA100_LAYOUT);
+        let (rows, complete, _) = fuse_row_dump(&rd, &wr, None, FUSE_BASE_GA100_LAYOUT);
         assert!(!complete);
         assert!(rows.is_empty());
         assert_eq!(m.writes.borrow().len(), 0);
@@ -7305,7 +8150,7 @@ mod tests {
         m.mem.borrow_mut().insert(fuse_iff(FUSE_BASE_TURING), 0xbadf_5040);
         let rd = |off: u32| m.rd(off);
         let wr = |off: u32, v: u32| m.wr(off, v);
-        let (rows, complete) = fuse_row_dump(&rd, &wr, Some((0, 3)), FUSE_BASE_TURING);
+        let (rows, complete, _) = fuse_row_dump(&rd, &wr, Some((0, 3)), FUSE_BASE_TURING);
         assert!(complete);
         assert_eq!(rows.len(), 4);
         assert_eq!(m.cmd_read_writes(), 8); // 4 rows x 2 passes
@@ -7319,10 +8164,160 @@ mod tests {
         m.mem.borrow_mut().insert(fuse_iff(FUSE_BASE_TURING), 0xbadf_5040);
         let rd = |off: u32| m.rd(off);
         let wr = |off: u32, v: u32| m.wr(off, v);
-        let (rows, complete) = fuse_row_dump(&rd, &wr, None, FUSE_BASE_TURING);
+        let (rows, complete, _) = fuse_row_dump(&rd, &wr, None, FUSE_BASE_TURING);
         assert!(!complete);
         assert!(rows.is_empty());
         assert_eq!(m.writes.borrow().len(), 0, "no range, no writes");
+    }
+
+    /// RIR-specific write-discipline oracle: the only permitted writes are
+    /// FUSEADDR (0..7 + restore), FUSECTRL 0/CMD_READ, and DEBUGCTRL with
+    /// only RWL (bit1) toggled.  FUSEDATA is read-only.
+    struct RirMock {
+        base: u32,
+        mem: std::cell::RefCell<std::collections::HashMap<u32, u32>>,
+        writes: std::cell::RefCell<Vec<(u32, u32)>>,
+        busy: std::cell::RefCell<u32>,
+        data: [u32; 8],
+        latch_broken: bool,
+    }
+    impl RirMock {
+        fn new(base: u32, saved_addr: u32, data: [u32; 8]) -> Self {
+            let mut mem = std::collections::HashMap::new();
+            mem.insert(fuse_ctrl(base), 4 << 16); // idle
+            mem.insert(fuse_addr(base), saved_addr);
+            mem.insert(fuse_debug(base), 0);
+            mem.insert(fuse_crc(base), 0x55);
+            mem.insert(fuse_iff(base), (0x1ff << 16) | 0);
+            Self {
+                base,
+                mem: std::cell::RefCell::new(mem),
+                writes: std::cell::RefCell::new(Vec::new()),
+                busy: std::cell::RefCell::new(0),
+                data,
+                latch_broken: false,
+            }
+        }
+        fn addr(&self) -> u32 {
+            *self.mem.borrow().get(&fuse_addr(self.base)).unwrap_or(&0)
+        }
+        fn rd(&self, off: u32) -> u32 {
+            if off == fuse_ctrl(self.base) {
+                let mut b = self.busy.borrow_mut();
+                if *b > 0 {
+                    *b -= 1;
+                    return FUSE_CMD_READ; // busy: state 0, cmd 1
+                }
+                return 4 << 16;
+            }
+            if off == fuse_data(self.base) {
+                return self
+                    .data
+                    .get(self.addr() as usize)
+                    .copied()
+                    .unwrap_or(0xdead_beef);
+            }
+            *self.mem.borrow().get(&off).unwrap_or(&0)
+        }
+        fn wr(&self, off: u32, v: u32) {
+            self.writes.borrow_mut().push((off, v));
+            let allowed = if off == fuse_addr(self.base) {
+                true
+            } else if off == fuse_ctrl(self.base) {
+                v == 0 || v == FUSE_CMD_READ
+            } else if off == fuse_debug(self.base) {
+                // only RWL (bit1) may differ from the saved value
+                (v & !0x2) == 0 || (v & !0x2) == 0x0040_0000
+            } else {
+                false
+            };
+            assert!(
+                allowed,
+                "RIR mock refuses write beyond address/CMD_READ/RWL: ({off:#x}, {v:#x})"
+            );
+            if off == fuse_ctrl(self.base) {
+                if v == FUSE_CMD_READ {
+                    *self.busy.borrow_mut() = 1;
+                }
+                return;
+            }
+            if off == fuse_addr(self.base) && self.latch_broken {
+                return;
+            }
+            self.mem.borrow_mut().insert(off, v);
+        }
+    }
+
+    #[test]
+    fn rir_read_decodes_and_restores() {
+        let base = FUSE_BASE_GA100_LAYOUT;
+        let mut data = [0xffff_ffffu32; 8];
+        data[7] = 0xffff_0923; // row7 low half = the live slot; row18 bit8
+        let m = RirMock::new(base, 8, data);
+        let rd = |off: u32| m.rd(off);
+        let wr = |off: u32, v: u32| m.wr(off, v);
+        let rows = fuse_rir_read(&rd, &wr, base).expect("RIR read should succeed");
+        assert_eq!(rows.len(), 8);
+        assert_eq!(rows[7], (7, 0xffff_0923));
+        assert_eq!(m.addr(), 8, "FUSEADDR restored");
+        assert_eq!(
+            *m.mem.borrow().get(&fuse_debug(base)).unwrap(),
+            0,
+            "DEBUGCTRL.RWL cleared"
+        );
+        let writes = m.writes.borrow();
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|&&(o, v)| o == fuse_ctrl(base) && v == FUSE_CMD_READ)
+                .count(),
+            8
+        );
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|&&(o, v)| o == fuse_ctrl(base) && v == 0)
+                .count(),
+            1
+        );
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|&&(o, _v)| o == fuse_debug(base))
+                .count(),
+            2,
+            "one RWL set, one restore"
+        );
+        // Drop order: DEBUGCTRL restore, then FUSEADDR restore.
+        assert_eq!(writes[writes.len() - 2], (fuse_debug(base), 0));
+        assert_eq!(writes[writes.len() - 1], (fuse_addr(base), 8));
+    }
+
+    #[test]
+    fn rir_guard_failure_performs_zero_writes() {
+        let base = FUSE_BASE_GA100_LAYOUT;
+        let m = RirMock::new(base, 8, [0; 8]);
+        m.mem.borrow_mut().insert(fuse_debug(base), 1); // unknown debug state
+        let rd = |off: u32| m.rd(off);
+        let wr = |off: u32, v: u32| m.wr(off, v);
+        let err = fuse_rir_read(&rd, &wr, base).unwrap_err();
+        assert!(err.contains("not a known-normal"), "{err}");
+        assert_eq!(m.writes.borrow().len(), 0, "no write may precede the guard");
+    }
+
+    #[test]
+    fn rir_latch_failure_restores_rwl_gate() {
+        let base = FUSE_BASE_GA100_LAYOUT;
+        let mut m = RirMock::new(base, 8, [0; 8]);
+        m.latch_broken = true;
+        let rd = |off: u32| m.rd(off);
+        let wr = |off: u32, v: u32| m.wr(off, v);
+        let err = fuse_rir_read(&rd, &wr, base).unwrap_err();
+        assert!(err.contains("did not latch"), "{err}");
+        // The drop guard clears RWL even on the error path; the address
+        // write is also ignored by this mock, so the saved 8 stays put.
+        assert_eq!(*m.mem.borrow().get(&fuse_debug(base)).unwrap(), 0);
+        assert_eq!(m.addr(), 8);
     }
 
     fn write_le16(buf: &mut [u8], off: usize, v: u16) {
@@ -7540,5 +8535,35 @@ mod tests {
         write_bit(&mut bad_cksum, 0x40, 0x80);
         bad_cksum[0x40 + 11] ^= 0x01; // corrupt checksum
         assert_eq!(parse_prom_bit(&bad_cksum), Err(PromBitError::NoBitHeader));
+    }
+
+    #[test]
+    fn goldilocks_conjunction_detects_the_glitch_signature() {
+        let mut vals: Vec<(&str, u32)> = GA100_SEC_ALIAS_ROWS[..17]
+            .iter()
+            .map(|(name, _)| (*name, 0))
+            .collect();
+        vals.extend([
+            ("FUSECTRL", 0xe004_0000),
+            ("CRC_STATUS", 0x55),
+            ("DISABLE_SW_OVR_STAT", 0),
+            ("ENABLE_FUSE_PROG_STAT", 1),
+            ("EN_SW_OVERRIDE", 1),
+            ("FUSEWDATA_PLM", 0xffff_ffff),
+            ("FUSECTRL_PLM", 0xffff_ffff),
+            ("FUSEOPT_PLM", 0xffff_ffff),
+            ("SECURE_FUSE_WDATA_WR_SEC", 0),
+        ]);
+        assert_eq!(goldilocks_verdict(&vals), 9);
+        // Stock card: SBFE=1, DSOV=1, fuse PLMs closed.
+        for (name, v) in vals.iter_mut() {
+            match *name {
+                "SECURED_BURN_FEAT_EN" => *v = 1,
+                "DISABLE_SW_OVR_STAT" => *v = 1,
+                "FUSEWDATA_PLM" | "FUSECTRL_PLM" | "FUSEOPT_PLM" => *v = 0xffff_ff8f,
+                _ => {}
+            }
+        }
+        assert!(goldilocks_verdict(&vals) < 9);
     }
 }

@@ -46,6 +46,15 @@ pub struct Interp {
     pub dma_copies: Vec<DmaCopy>,
     /// host bytes delivered by a DMA into DMEM (indexed by dma count)
     pub host_buffers: Vec<Vec<u8>>,
+    /// The loader-placed WPR meta block (256B snapshot of the seed at
+    /// DMEM 0x400). The TU102 flow reads it back through XDMA (xdld to
+    /// dst 0x400); non-signature XDMA loads transfer zeros by default,
+    /// which zeroed the seed and tripped the 0x89 magic check.
+    pub meta_page: Vec<u8>,
+    /// bytes dropped by out-of-DMEM XDMA destinations (range-guarded in
+    /// wr8) — surfaced in the run summary so silent truncation becomes
+    /// visible
+    pub xdma_dropped: u64,
     pub halted: bool,
     pub exit_reason: String,
     pub steps: u64,
@@ -101,6 +110,8 @@ impl Interp {
             io_writes: Vec::new(),
             dma_copies: Vec::new(),
             host_buffers: Vec::new(),
+            meta_page: Vec::new(),
+            xdma_dropped: 0,
             halted: false,
             exit_reason: String::new(),
             steps: 0,
@@ -160,6 +171,8 @@ impl Interp {
         wr64(0x4b8, 0x2af0_0000); // vgaOffset
         wr64(0x4c0, 0x110_0000); // fbSize - vgaOffset
         self.dmem[0x400 + 241] = 0x1; // flags: CLOCK_BOOST
+        // snapshot for the XDMA meta read-back (TU102 flow: xdld dst 0x400)
+        self.meta_page = self.dmem[0x400..0x500].to_vec();
         // The expected-values check (0x8b1: ld D[$r0=0xd500] == 1) reads a
         // runtime-populated table entry — the booter's earlier stages store
         // the descriptor results here.
@@ -234,6 +247,13 @@ impl Interp {
         // 0xb75: id = 0x8e04 + stage*0x70): the low byte is the entry
         // count — must be 1..0xfe (0x00/0xff report status 0x1a at 0xc04).
         self.param_values.push((0x8e04, 1));
+        // NOTE (2026-11-30 deep-flow round): the TU102 flow consumes the
+        // 0x8e04 response (constant 1) in the expected-values comparator
+        // and exits with status 1 there — the real secure service returns
+        // meta-derived per-entry values, not constants. Extra constant
+        // seeds for the sibling ids were tried and proven dead (step count
+        // bit-identical); removed. Advancing past this exit needs
+        // meta-derived response modeling, not more constants.
 
         // The loader-provided boot descriptor at DMEM 0x200 (the NS stub
         // snapshots mailboxes there; "any non-zero skips the default fill").
@@ -319,6 +339,13 @@ impl Interp {
         // set, error bits clear; the doorbell follows the pending flag;
         // the response value is looked up per the last query id.
         match addr {
+            // PTIMER TIME_LOW/HIGH (I[0xb00]/I[0xc00], envytools io.rst):
+            // the booter's timeout loops poll the wall clock — a frozen 0
+            // deadlocked the descriptor-walk stage (0x77d9 loop, 2026-11-30
+            // composite-search round); a steps-derived monotonic clock
+            // lets timeouts expire naturally.
+            0xb00 => return (self.steps & 0xffff_ffff) as u32,
+            0xc00 => return ((self.steps >> 32) & 0xffff_ffff) as u32,
             0xd000 => return 0x1c0000,
             0xd400 => return self.param_pending as u32,
             0xd500 => {
@@ -338,6 +365,15 @@ impl Interp {
                     .map(|(_, v)| *v)
                     .unwrap_or(0);
             }
+            // NOTE (2026-11-30, attempt10 field calibration): the real
+            // writer helper's readback checks are NOT the discriminator
+            // behind the interp's high-pitch writer stalls - modeling
+            // I[0x1c000] as a badf-shaped status (the physically-plausible
+            // guess) routed writers into the helper's error continuation
+            // (mailbox-loop at 0x1000) and killed the chain entirely, while
+            // real silicon fires every pitch to the geometric bound. The
+            // stall lives in the unmodeled depth of the writer body; the
+            // field bound (328, CANARY-PRE a=0xc0de101d) is the authority.
             _ => {}
         }
         for (a, v) in &self.io_reads {
@@ -387,6 +423,7 @@ impl Interp {
         }
         match name {
             "sp" => self.sp,
+            "flags" => self.flags,
             _ => 0,
         }
     }
@@ -493,6 +530,33 @@ impl Interp {
             })
         };
         let expr = |i: usize| -> Option<Expr> { ops.get(i).and_then(|o| o.exprs.first().cloned()) };
+
+        // xbit dst, $flags, <fl-token> — the flag selector rides in
+        // Insn::suffix (envytools falcon.c tabfl: c/o/s/z = the flag-model
+        // bits carry/zero/sign/overflow). Without this the selector token
+        // was lost at parse and $flags evaluated 0 — every meta-shape check
+        // of the form `cmp; xbit; xor 1; shl` raised a spurious error code
+        // 0x2 and the TU102 flow exited before the signature DMA
+        // (2026-11-30 composite-search round). The register-index form
+        // (xbit dst, src, bitreg) stays on the generic ALU path below.
+        if name == "xbit" && insn.render().contains("$flags") {
+            let bit = insn.suffix.iter().find_map(|t| match t.as_str() {
+                "c" => Some(0u32),
+                "z" => Some(1u32),
+                "s" => Some(2u32),
+                "o" => Some(3u32),
+                _ => None,
+            });
+            let v = match bit {
+                Some(b) => (self.flags >> b) & 1,
+                None => self.flags & 1,
+            };
+            if let Some(Expr::Reg(d)) = expr(0) {
+                self.set_reg(&d, v);
+            }
+            self.pc = next;
+            return Ok(());
+        }
 
         match name {
             "mov" | "movw" | "sethi" | "hswap" | "clear" | "not" | "neg" => {
@@ -882,12 +946,29 @@ impl Interp {
                         // the host buffer for those leaked 0xaa fill into
                         // the descriptor area and tripped 0x8070's source
                         // alignment check (src 0xaaaabaaa, status 0x2).
-                        let host = if sig_page { self.host_buffers.first().cloned().unwrap_or_default() } else { Vec::new() };
+                        let host = if sig_page {
+                            self.host_buffers.first().cloned().unwrap_or_default()
+                        } else if dst == 0x400 && !self.meta_page.is_empty() {
+                            // the meta validator's own read-back of the
+                            // loader-placed WPR meta (TU102 flow)
+                            self.meta_page.clone()
+                        } else {
+                            Vec::new()
+                        };
                         for k in 0..0x100usize {
                             let b = host.get((off + k as u32) as usize).copied().unwrap_or(0);
                             self.wr8((dst + k as u32) as usize, b as u32);
                         }
-                        self.dma_copies.push(DmaCopy { dst, len: 0x100 });
+                        if dst + 0x100 <= DMEM_SIZE as u32 {
+                            self.dma_copies.push(DmaCopy { dst, len: 0x100 });
+                        } else {
+                            // outside the modeled DMEM (the TU102 RM staging
+                            // window, xdbase-derived 0xdf8xx): the writes are
+                            // dropped by wr8's range guard — count them so
+                            // the run summary shows the drop instead of
+                            // hiding it
+                            self.xdma_dropped += 0x100;
+                        }
                     }
                     if sig_page && *is_load && dst + 0x100 > 0xff00 {
                         touched_stack = true;

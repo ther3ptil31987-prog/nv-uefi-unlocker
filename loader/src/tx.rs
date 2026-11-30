@@ -1322,7 +1322,19 @@ pub fn run_transaction(
         // CTL-bit7, 3s quiet window, the #17/#62 matrix arm - was retired
         // 2026-11-25 with its marker; the field-proven default fire is the
         // only path.)
-        tb::booter_fire_direct(gpu, &hdr, booter_view, meta_dma.dev)?;
+        if let Err(e) = tb::booter_fire_direct(gpu, &hdr, booter_view, meta_dma.dev) {
+            // Constitution §9.5: never leave a V67-published meta page
+            // behind. The fire's internal polls (HALT/PLM wait) unwind
+            // THROUGH here on timeout - restore before propagating (the
+            // booter_ok block below only covers non-propagating paths;
+            // first observed on the AD107 dive40/457 shots 2026-11-30,
+            // docs/evidence/ad107-28e0/dive-verdict-FIRSTHOP-DEAD.md).
+            let meta = unsafe { core::slice::from_raw_parts_mut(meta_dma.host, tb::WPR_META_SIZE) };
+            tb::signature_restore(meta, stock_dma.dev, assets.stock_sig.len() as u64);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            info!("TX: stock signature restored (booter-wait unwind)");
+            return Err(e);
+        }
     } else {
         // Canonical wait split (unlock_610.c falcon_hs): the GA102 V67's
         // tail is the fill self-loop - the booter never halts and writes no
@@ -1335,7 +1347,15 @@ pub fn run_transaction(
         } else {
             tb::BooterWait::Halt
         };
-        tb::booter_fire(gpu, &hdr, booter_view, meta_dma.dev, wait)?;
+        if let Err(e) = tb::booter_fire(gpu, &hdr, booter_view, meta_dma.dev, wait) {
+            // Constitution §9.5 on the propagated-timeout path (see the
+            // turing branch above for the full note).
+            let meta = unsafe { core::slice::from_raw_parts_mut(meta_dma.host, tb::WPR_META_SIZE) };
+            tb::signature_restore(meta, stock_dma.dev, assets.stock_sig.len() as u64);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            info!("TX: stock signature restored (booter-wait unwind)");
+            return Err(e);
+        }
     }
     info!("TX: booter fired");
 
@@ -1637,8 +1657,17 @@ pub fn run_transaction(
         // Xid and no reset.
         info!("TX-tu10x: FLR skipped (Turing FEAT PLM does not survive FLR - the unlock ships as-is; booter sanitize was the cleanup)");
     } else if crate::tx::probe_file("\\tx-no-flr.txt") {
-        // \tx-no-flr.txt (issue #242 ablation diagnostic): hand the unlocked
-        // Ada/GA10x device to the OS WITHOUT the FLR. The unlock itself is
+        // \tx-no-flr.txt: hand the unlocked Ada/GA10x device to the OS
+        // WITHOUT the FLR. Per-family semantics settled 2026-12-01: Turing
+        // skips the FLR unconditionally in the branch above (the FEAT PLM
+        // does not survive an FLR there, so this marker is meaningless on
+        // a 20-series stick); GA10x must FLR (B7: no-FLR is architecturally
+        // unreachable - a fired heavy-secure SEC2 can only be stopped by
+        // FLR or power loss - so on ga10x this marker is forensics/ablation
+        // only and the handoff fails); Ada takes both (without the FLR the
+        // Windows driver FLRs the function itself during init and the AON
+        // unlock survives that driver-initiated reset, #99 field record).
+        // Origin: issue #242 ablation. The unlock itself is
         // already in and read back above; on these families the AON island
         // holds it across any reset, so the FLR here is state cleanup, not
         // part of the unlock - upstream wording: FLR "disposes of the old
@@ -1659,6 +1688,47 @@ pub fn run_transaction(
         info!(
             "NO-FLR: WPR2={wpr_lo:#x}/{wpr_hi:#x} (left live) SS0={ss0_rb:#x} SS1={ss1_rb:#x}"
         );
+        // Host-side falcon cleanup, synthesizing the FLR's falcon-cleanup
+        // effect without the FLR itself. The payload cannot clear its own
+        // falcon remnants (the SEC2 fuse window cannot reach its own
+        // engine block - the B3/B5/B6 mailbox clears and ENG_RESET pulses
+        // never landed, bench-verified), so the host does it: ENG_RESET
+        // assert/deassert on both falcons + explicit mailbox clears. The
+        // GSP stays on the light path (it is FWSEC-halted already, only
+        // the mailbox/exci residue to clear); the SEC2 gets the full
+        // reset (the booter IMEM/DMEM/stage-code remnant is the big one).
+        // The AON unlock is untouched by all of this.
+        info!("NO-FLR cleanup: host-side SEC2 halt + ENG_RESET + mailbox clears (synthesize the FLR falcon cleanup)");
+        // THE MISSING STEP from the last round: the SEC2 core was still
+        // RUNNING its stage-code loop - it re-wrote MBOX0=0x15 within
+        // microseconds of every mailbox clear, and the ENG_RESET bit0
+        // never stopped it (the pre-reset poll has timed out on this
+        // state all along - HW bug 3419321 - so the reset-ready never
+        // asserts). The host CAN write SEC2_CPUCTL (the fire-path
+        // write-probe proved it), so halt the core FIRST, then the
+        // mailbox clears have no re-writer left.
+        gpu.write32(crate::tx::eng::SEC2 + 0x100, 0x0000_0000); // CPUCTL: clear START, halt the SEC2
+        let eng = gpu.read32(crate::tx::eng::SEC2 + 0x3c0)?;
+        gpu.write32(crate::tx::eng::SEC2 + 0x3c0, eng | 1);
+        for _ in 0..10 {
+            let _ = gpu.pci.bar_read_u32(gpu.bar, (crate::tx::eng::SEC2 + 0x3c0) as u64);
+        }
+        gpu.write32(crate::tx::eng::SEC2 + 0x3c0, eng & !1u32);
+        for _ in 0..10 {
+            let _ = gpu.pci.bar_read_u32(gpu.bar, (crate::tx::eng::SEC2 + 0x3c0) as u64);
+        }
+        gpu.write32(crate::tx::eng::SEC2 + 0x40, 0);
+        gpu.write32(crate::tx::eng::SEC2 + 0x44, 0);
+        gpu.write32(crate::tx::eng::SEC2 + 0x100, 0x0000_0010); // CPUCTL back to the cold idle shape
+        // GSP: the light path - it is FWSEC-halted already (CPUCTL=0x10),
+        // only the mailbox/exci residue to clear.
+        gpu.write32(crate::tx::eng::GSP + 0x40, 0);
+        gpu.write32(crate::tx::eng::GSP + 0x44, 0);
+        let (sec2_rb, mbox_rb) = (
+            gpu.pci.bar_read_u32(gpu.bar, (crate::tx::eng::SEC2 + 0x100) as u64),
+            gpu.pci.bar_read_u32(gpu.bar, (crate::tx::eng::SEC2 + 0x40) as u64),
+        );
+        info!("NO-FLR cleanup done: SEC2 CPUCTL={sec2_rb:#x} MBOX0={mbox_rb:#x} (want 0x10/0x0)");
     } else {
         let flr_expect_unlock = payload_mode && booter_ok;
         tb::flr_phase(gpu, assets.family, flr_expect_unlock)?;

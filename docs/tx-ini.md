@@ -97,6 +97,7 @@ profile 专用）。
 | `flush_lines` | 0..=4096 | `tx-flush-lines.txt` | ini 严格 |
 | `rebar` | `read` / `scan` / `<target>/<advertise>`（如 `11/9`；**恒斜杠形，0=该侧不写，`0/0`=整臂跳过**；裸 `11`/半斜杠拒跑） | `tx-rebar.txt`、`tx-rebar-read.txt`、`tx-rebar-scan.txt` | ini 严格（target 0..=19，advertise 0..=15）。**SBR 内建**：所有 rebar 臂自动先跑纪律窗 SBR（XVE 页 reset-gated，无 SBR=硬死锁），`sbr_gpu` 臂已随内建化退役 |
 | `rebar_route` | `mmio` / `ecam` | `tx-rebar-ecam.txt` | — |
+| `wpr` | `small` / `big` | `tx-small-wpr.txt`、`tx-big-wpr.txt` | ini 严格（枚举两值；与本表两 marker 任一同设 = 拒）。**语义（2026-11-30 起）**：small-WPR（960 KiB heap，Cyridd 40HX 配方）是 **Turing 默认**——attempt7/8 两驱动栈实机接受（GSP-ON + legacy GSP-OFF，TU106 台架）；`wpr = big` / `\tx-big-wpr.txt` 恢复 driver-exact 大堆（TU11x 判别或回归对照用）；`wpr = small` / `\tx-small-wpr.txt` 在 GA/AD 上强制小堆（无实证，实验臂）。两 marker 同时在盘 = 拒跑（loader init 二义检查，ini 机制之外） |
 
 ### 列表臂
 
@@ -115,6 +116,13 @@ profile 专用）。
 
 这些只在 evidence 指引里点名出现；写成 ini 键会得到 unknown-key 警告。
 零字节文件本身就是"你得知道它存在才能设"的使用门槛，保留。
+
+`tx-no-flr.txt` 三系语义（2026-12-01 定谳）：20 系**必须不 FLR**（Turing
+FEAT PLM 不活过 FLR，loader 对 Turing 无条件跳过——此 marker 在 20 系盘
+无效果也无需放）；30 系**必须 FLR**（B7：no-FLR 架构性不可达——已发射的
+heavy-secure SEC2 只能被 FLR 或断电停止，ga10x 上仅取证/消融用，交棒会
+失败）；40 系**均可**（不 FLR 时 Windows 驱动 init 自行 FLR 该 function
+救回，#99：AON 解锁活过驱动发起的 FLR）。
 
 ## 示例
 

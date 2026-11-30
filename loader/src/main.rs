@@ -19,6 +19,7 @@ mod gop;
 mod keywait;
 mod logging;
 mod pci;
+mod preflight;
 #[cfg(feature = "diag")]
 mod revive;
 mod sample;
@@ -223,6 +224,10 @@ fn main() -> Status {
             }
         });
     }
+    // Preflight (pre-confirm, pure UEFI services - zero hardware touch):
+    // CSM presence via EFI_LEGACY_BIOS_PROTOCOL. Borrowed UX from
+    // universal-gpu-unlock's live menu checks; see preflight.rs.
+    preflight::csm_line();
     let confirmed = if let Some(secs) = config::armed() {
         info!(
             "CONFIRM: armed mode (i_know_what_i_am_doing, marker or tx.ini) - {secs}s countdown auto-runs, ANY key aborts"
@@ -265,6 +270,10 @@ fn main() -> Status {
             gop::enumerate_gop();
         }
     }
+
+    // ReBAR verdict (borrowed UX): the cap details already printed per GPU
+    // during enumerate (describe_nvidia); state the non-prerequisite once.
+    preflight::rebar_note(!gpus.is_empty());
 
     // Phase: SAMPLE (M1: read-only cold-state register sweep). Bug fix:
     // this used to always run gpus.first(), ignoring tx-select-bdf.txt - on
@@ -947,6 +956,30 @@ so no transaction was attempted and nothing was written"
             if let Some(bm) = bridge_master.as_mut() {
                 bm.release();
                 info!("TX: bridge BME restored after the failure FLR");
+            }
+            // Native-GOP rebuild on the failure path too (the 2026-11-30
+            // operator question "emergency stop then no native-gop
+            // recovery?"): the rebuild block inside tx runs only on the
+            // success handoff, so every failure boot before this change
+            // walked a dark handoff - on MUX laptops the measured cost is
+            // the 100%-brightness lock (ad107-28e0/brightness-gop-skip-
+            // OBSERVATION.md), and on CSM boards the rebuild IS the only
+            // CSM-safe recovery (the generic ConnectController hangs,
+            // #107 - never called here). The card is post-emergency-FLR =
+            // the fresh-reset state GOP init expects, so this is the
+            // native-like ordering. The rebuild's own axiom bounds it:
+            // any internal failure keeps boot state and bootmgfw
+            // self-establishes; `reconnect = off` still wins. The claim's
+            // gop_seen/attrs context is gone here, so a hybrid-display
+            // box pays the ~2s no-child attempt (issue #261: harmless
+            // SUCCESS-without-child) - accepted over leaving the class
+            // unrecovered. The EBUSY refusal path stays dark on purpose:
+            // no FLR, no MMIO write, the display engine never left the
+            // boot-GOP state.
+            if !config::reconnect_off() {
+                if let Err(e) = crate::gop_native::recover(g.handle, &pci, None) {
+                    info!("TX-FAIL: native-GOP recovery failed: {e} - console left to bootmgfw (a wrong reconnect is worse than none)");
+                }
             }
             tx::handoff_out(&pci);
             CardOutcome::Attempted
