@@ -218,6 +218,30 @@ pub fn falcon_reset(gpu: &TxGpu, base: u32, _fbif: u32, falcon2: u32, switch_to_
     }
     // Scrub wait (must complete).
     gpu.poll_us(base + 0xf4, 1 << 12, 0, 1_000_000, true)?;
+    // Turing scrub wait (gpu-unlock PR #294, silicon 10/10 vs 3/10 before):
+    // the HWCFG2 bit12 wait above is a NO-OP on TU10x - field-measured on a
+    // TU104, right after the reset DMACTL reads 0x7 (IMEM/DMEM scrub still
+    // running) while bit12 already reads 0, and DMACTL & 0x6 clears ~20 us
+    // later. A loader written mid-scrub never halts - reproduced on the
+    // TU106 bench 2026-12-01 (first six-direct round: NS stub + sanitize
+    // progressed, payload never landed, 5s CPUCTL-halt timeout, with an
+    // EARLIER revision of this fix polling the WRONG register 0x110 =
+    // DMATRFBASE and therefore passing instantly = inert). The kernel's
+    // kflcnWaitForResetToFinish_TU102 polls the DMACTL scrub bits instead
+    // (DMACTL = base + 0x10c; bits 1:2 = IMEM/DMEM scrubbing, bit 0 =
+    // DMA_RESET stays out of the mask); poll both (belt and braces).
+    // Tolerated timeout so GA10x behavior is unchanged even if a wedge
+    // reports stuck bits.
+    if let Err(e) = gpu.poll_us(base + 0x10c, 0x6, 0, 1_000, false) {
+        match e {
+            TxError::ETimeout { tolerated: true } => {
+                info!(
+                    "Falcon DMACTL scrub poll timed out (tolerated): base={base:#x} - continuing (the HWCFG2 wait governs GA10x)"
+                );
+            }
+            other => return Err(other),
+        }
+    }
     let hwcfg = gpu.read32(base + 0xf4)?;
     if hwcfg & (1 << 10) != 0 {
         if !switch_to_falcon {
@@ -1329,6 +1353,24 @@ pub fn run_transaction(
             // booter_ok block below only covers non-propagating paths;
             // first observed on the AD107 dive40/457 shots 2026-11-30,
             // docs/evidence/ad107-28e0/dive-verdict-FIRSTHOP-DEAD.md).
+            // Failure-path WITNESS dump (2026-12-02, round #5 lesson): the
+            // success path reads 0x1480-0x148c only after a halt, but a
+            // walk that completes its writes and then spins in the
+            // completion cascade (the FF38 0x6521 SE/CSB shape - no mailbox
+            // write, no halt) dies HERE, and the failure FLR wipes the
+            // scratch. Read the multi-write witness registers BEFORE the
+            // unwind: planted 0xC0DE00xx values = the walk reached that
+            // slot (the A/V slot map), 0/badf = it never got there.
+            let wit = [
+                gpu.pci.bar_read_u32(gpu.bar, 0x0000_1480),
+                gpu.pci.bar_read_u32(gpu.bar, 0x0000_1484),
+                gpu.pci.bar_read_u32(gpu.bar, 0x0000_1488),
+                gpu.pci.bar_read_u32(gpu.bar, 0x0000_148c),
+            ];
+            info!(
+                "BOOTER-FAIL-WITNESS: 0x1480={:#010x} 0x1484={:#010x} 0x1488={:#010x} 0x148c={:#010x} (pre-FLR, pre-restore - the walk's slot map on the failure path)",
+                wit[0], wit[1], wit[2], wit[3]
+            );
             let meta = unsafe { core::slice::from_raw_parts_mut(meta_dma.host, tb::WPR_META_SIZE) };
             tb::signature_restore(meta, stock_dma.dev, assets.stock_sig.len() as u64);
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);

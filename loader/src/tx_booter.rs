@@ -687,10 +687,18 @@ pub fn booter_fire_direct(gpu: &TxGpu, hdr: &BooterHdr, image: &[u8], meta_dma: 
             dma_landed = true;
             break;
         }
-        if v == 0xdead_5ec2 {
-            info!("BOOTER-DIRECT: sanitize reached DMEM[0x600] at sample {i} - no payload landed before it");
+        if v == 0xdead_5ec2 && !sanitized {
+            // Record the first sanitize sighting but KEEP WATCHING: the
+            // 2026-12-01 six-direct rounds (#1/#2) both broke here at
+            // sample 0 and went blind - if the stock order is
+            // sanitize-buffer-then-signature-DMA, a late DMA lands after
+            // this point and the old break hid it. The verdict now
+            // separates "sanitize only, watched to the end" from "never
+            // watched".
+            info!(
+                "BOOTER-DIRECT: sanitize reached DMEM[0x600] at sample {i} - continuing to watch for a late signature DMA"
+            );
             sanitized = true;
-            break;
         }
         let halted = gpu.pci.bar_read_u32(gpu.bar, (base + FALCON_CPUCTL) as u64) & 0x10 != 0;
         if halted {
@@ -1023,7 +1031,8 @@ pub fn verify_execution(gpu: &TxGpu, family: &str, payload_mode: bool, meta: &[u
     let wit0 = gpu.pci.bar_read_u32(gpu.bar, 0x0000_1480);
     let wit1 = gpu.pci.bar_read_u32(gpu.bar, 0x0000_1484);
     let wit2 = gpu.pci.bar_read_u32(gpu.bar, 0x0000_1488);
-    info!("POST-BOOT: WITNESS 0x1480={wit0:#010x} 0x1484={wit1:#010x} 0x1488={wit2:#010x} (pre-FLR)");
+    let wit3 = gpu.pci.bar_read_u32(gpu.bar, 0x0000_148c);
+    info!("POST-BOOT: WITNESS 0x1480={wit0:#010x} 0x1484={wit1:#010x} 0x1488={wit2:#010x} 0x148c={wit3:#010x} (pre-FLR; 0x1488/0x148c = the six-recipes-ctrl probe's A/V targets - planted 0xC0DE00xx values = the walk reached that slot with the right alignment)");
     if !payload_mode {
         if mbox0 != 0 {
             info!("POST-BOOT: booter status {mbox0:#x} (nonzero = failed)");
