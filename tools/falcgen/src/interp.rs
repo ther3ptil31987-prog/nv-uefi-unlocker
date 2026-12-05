@@ -82,6 +82,30 @@ pub struct Interp {
     pub param_id: u32,
     /// per-id response values (seeded: what the SEC2 service would answer)
     pub param_values: Vec<(u32, u32)>,
+    /// per-id service STALL (issue #286 modeling). A read-type submit
+    /// (IO 0xd100 <- id|0x10000) whose id is in this set never posts its
+    /// doorbell (IO 0xd400 stays 0) and freezes the PTIMER, so the booter's
+    /// response poll spins forever. This is the faithful "the external ACK
+    /// never arrives in BOOT_DIRECT" model that the always-ready default
+    /// (0xd000=0x1c0000, 0xd400 instant) structurally cannot express - the
+    /// reason the stock-completion terminal (0x7e62 -> D66/CCB/D27 release)
+    /// replays green here yet never HALTs on TU11x silicon. Empty = the
+    /// legacy instant-response behavior (all goldens unchanged).
+    pub stall_ids: Vec<u32>,
+    /// Stall the doorbell for read-type submits AFTER the Nth one (1-based).
+    /// Models the #286 finding that the common tail-cascade service reads are
+    /// answered in BOOT_DIRECT but the stock-completion release path's extra
+    /// reads (D66/CCB/D27: 10 reads vs the park terminal's 4) starve - the
+    /// park terminal halts, the completion terminal spins at the 0xbe8
+    /// doorbell poll. u32::MAX (default) = never stall by count.
+    pub stall_reads_after: u32,
+    /// count of read-type submits seen so far (drives stall_reads_after)
+    pub read_submits: u32,
+    /// set while a stalled read-type query is outstanding
+    pub param_stalled: bool,
+    /// PTIMER (IO 0xb00/0xc00) value frozen at the moment the stall began,
+    /// so a poll's wall-clock timeout can never rescue the spin
+    pub stall_clock: u64,
     /// fuse row select (written to IO 0x1c100; data read at 0x1c200)
     pub fuse_row: u32,
     /// per-row fuse values (seeded: production-card state)
@@ -135,6 +159,11 @@ impl Interp {
             param_pending: false,
             param_id: 0,
             param_values: Vec::new(),
+            stall_ids: Vec::new(),
+            stall_reads_after: u32::MAX,
+            read_submits: 0,
+            param_stalled: false,
+            stall_clock: 0,
             fuse_row: 0,
             fuse_rows: Vec::new(),
             last_d200: 0,
@@ -376,10 +405,18 @@ impl Interp {
             // deadlocked the descriptor-walk stage (0x77d9 loop, 2026-11-30
             // composite-search round); a steps-derived monotonic clock
             // lets timeouts expire naturally.
-            0xb00 => return (self.steps & 0xffff_ffff) as u32,
-            0xc00 => return ((self.steps >> 32) & 0xffff_ffff) as u32,
+            0xb00 => {
+                let s = if self.param_stalled { self.stall_clock } else { self.steps };
+                return (s & 0xffff_ffff) as u32;
+            }
+            0xc00 => {
+                let s = if self.param_stalled { self.stall_clock } else { self.steps };
+                return ((s >> 32) & 0xffff_ffff) as u32;
+            }
             0xd000 => return 0x1c0000,
-            0xd400 => return self.param_pending as u32,
+            0xd400 => {
+                return if self.param_stalled { 0 } else { self.param_pending as u32 }
+            }
             0xd500 => {
                 if let Some((_, v)) = self
                     .param_values
@@ -776,6 +813,12 @@ impl Interp {
                             self.param_id = v & 0xffff;
                             if v & 0x10000 != 0 {
                                 self.param_pending = true;
+                                self.read_submits += 1;
+                                self.param_stalled = self.stall_ids.contains(&(v & 0xffff))
+                                    || self.read_submits > self.stall_reads_after;
+                                if self.param_stalled {
+                                    self.stall_clock = self.steps;
+                                }
                             } else if let Some(slot) = self
                                 .param_values
                                 .iter_mut()
@@ -787,6 +830,7 @@ impl Interp {
                             }
                         } else if a == 0xd400 {
                             self.param_pending = false; // the ack
+                            self.param_stalled = false;
                         } else if a == 0xd200 {
                             self.last_d200 = v; // the write-type payload
                         } else if a == 0x1c000 {

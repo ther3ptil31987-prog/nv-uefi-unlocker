@@ -68,14 +68,26 @@ For read-back verdicts, Turing behavior, Linux checks and handoff diagnosis, use
   nonzero, 0x300..0x33f 0/64); its IFF starts at 0x21e, so the reserve hint
   correctly stays off. The default RIR read now derives its resting-FUSEADDR
   cap from the readable IFF domain (GA106 rests at 0x23f=575; the old
-  GA100 512 fallback aborted there).
-  `--fuse-window` sweeps the whole 0x820000..0x825fff aperture; `--fuse-json`
-  writes one schema object per card for offline differential work. The GA10x
+  GA100 512 fallback aborted there). 0.8.24 widens the IFF field decode to
+  12 bits: GB20x parts carry 1,114-row domains (0x0459043b = rows
+  1083..1113), which the old 10-bit mask printed as rows 59..89.
+  `--fuse-window` sweeps the whole 0x820000..0x825fff aperture; on Turing
+  (TU10x/TU11x) the same sweep follows the live `-0x7FF000` bank
+  (0x21000..0x26ffc) instead of skipping the family, and the shifted
+  `FEATURE_FUSES_OVERRIDE_DISABLE` (0x213f0) is printed explicitly so a
+  zero cannot vanish from the nonzero-only run output; `--fuse-json`
+  writes one schema object per card (now with `window_base`) for offline
+  differential work. The GA10x
   window/readiness offsets come from a public GA102 bench line's read-only
   scans (single hardware line) and are printed as bench-derived, unvalidated
   on the local die; the leaked NVIDIA header and its JSON derivatives were
   not imported, and no fuse field map is asserted (same-die differential is
-  still the open item).
+  still the open item). Live TU11x (1660 SUPER, 2026-12-05): the mapped
+  surface ends at 0x227ff (last nonzero word 0x227b0); 0x22000..0x223ff and
+  0x22800..0x26ffc read 0xbadf1100 on 4864/4864 words (undecoded, not fuse
+  data), and the shifted FUSE_VER (0x25140) sits in that tail while the
+  direct 0x824140 is PLM-blocked, so the fuse version is not readable
+  through either face.
 
 Architecture identification covers Maxwell through Rubin; the FEAT unlock verdict is available for the mapped Turing/Ampere/Ada/Blackwell families (Blackwell read-only: `--reapply` correctly refuses because the PLM only opens from PL3 firmware). Output uses colored addresses and verdicts on a console; pipes or `NO_COLOR` select plain text. Parked GPUs can be woken through NVAPI GC6Control.
 
