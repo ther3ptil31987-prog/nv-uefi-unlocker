@@ -849,9 +849,8 @@ fn read_boot_file_uncached(path: &str) -> Inner {
         Ok(p) => p,
         Err(_) => { info!("TX-ASSET-DIAG: {path} not UCS-2 convertible"); return Inner::Failed; }
     };
-    // Keep the &str form: the issue-#139 subfolder retry runs after `path`
-    // is shadowed by the CStr16 the file protocol takes.
-    let orig_path = path;
+    // Shadow to the CStr16 the file protocol takes; the TX-ASSET-DIAG
+    // lines print the same path through CStr16's Display.
     let path: &uefi::CStr16 = &path_c;
     use alloc::vec::Vec;
     use uefi::proto::media::file::{File, FileInfo, FileMode, FileAttribute};
@@ -869,29 +868,14 @@ fn read_boot_file_uncached(path: &str) -> Inner {
         Err(e) => {
             // NOT_FOUND is the one error that means "the stick does not carry it".
             if e.status() == uefi::Status::NOT_FOUND {
-                // Issue #139: both makers default to `-Out .\usbroot`, and a user
-                // who runs them with the STICK as the working directory leaves the
-                // whole folder on the volume instead of its contents. Root-only
-                // reads turned that into a silent "card skipped" with no unlock
-                // attempt at all (symptom: transaction never ran, ssdiag says
-                // NOT_UNLOCKED, reporter files it as a failed unlock).
-                // One read-only retry, one level down, guarded against recursion.
-                // Assets only: markers (\tx-*.txt) are UI switches, they are
-                // never part of the maker's output folder, and probing that
-                // folder for them produced a confusing line in field logs
-                // (issue #165: "\usbroot\tx-select-bdf.txt fs open failed
-                // ACCESS_DENIED" on a stick where the marker simply did not
-                // exist - it reads like a fault, it is not one).
-                let asset_shaped = orig_path.ends_with(".bin");
-                if asset_shaped && !orig_path.starts_with("\\usbroot\\") {
-                    let alt = alloc::format!("\\usbroot{}", orig_path);
-                    let probe = read_boot_file_uncached(&alt);
-                    if matches!(probe, Inner::Content(_)) {
-                        info!("TX-ASSET-DIAG: {path} absent at the volume root - using {alt}");
-                        info!("TX: assets sit in a subfolder - the loader reads only the volume root; copy the CONTENTS of \\usbroot\\ to the stick root, keeping EFI/BOOT/BOOTX64.EFI (issues #139/#142)");
-                        return probe;
-                    }
-                }
+                // Issue #139's `\usbroot\` subfolder retry is retired: the
+                // maker's catalog/one-key flow plus the FAQ's "copy the
+                // CONTENTS" guidance cover the misplacement class, and the
+                // retry could never succeed as written (it re-entered the
+                // reader while the outer exclusive volume open was still
+                // held, so its first open returned ACCESS_DENIED). A stick
+                // that still carries the folder one level down is named by
+                // the family-asset precheck in main.rs before the loop.
                 info!("TX-ASSET-DIAG: {path} absent");
                 return Inner::Absent;
             }
@@ -2303,6 +2287,39 @@ pub fn probe_rebar_reads(pci: &crate::pci::PciIo, gpu: &TxGpu) {
     info!("REBAR-READ: complete - every access survived");
 }
 
+/// Pre-write alignment guard for the tx-rebar target (D#324, 2026-12-06).
+/// BAR sizing is a power-of-two negotiation: selecting size_idx n makes the
+/// hardware decode `1 MiB << n` at the BAR1 base, and base bits below that
+/// size are not decodable - the window collapses to its aligned floor. At
+/// D#324 the firmware had placed BAR1 at `0x50000000` (a 256M allocation);
+/// the 2G request floored the base to 0 and the handoff hung before Windows
+/// painted (`HANDOFF-PCI cfg14=0000000c cfg18=0`). The old code only
+/// verified the size-select register, so the "readback-verified" pass was
+/// meaningless for the window that actually broke. Refuse BEFORE any write
+/// when the current base cannot host the target; the caller keeps the
+/// advertised max and the boot window intact. This is a guard, not a
+/// rebalancer - moving the base is VBIOS/BIOS work, never a boot-app BAR
+/// relocation (see docs/evidence/d324-2080ti-22g/).
+fn rebar_check_target(base: u64, size_idx: u32) -> Result<(), TxError> {
+    if size_idx == 0 {
+        return Ok(()); // that side is not written (ini "0 = don't touch")
+    }
+    let size = 1u64 << (size_idx + 20); // 1 MiB << size_idx
+    if base & (size - 1) == 0 {
+        return Ok(());
+    }
+    let max_align = 1u64 << base.trailing_zeros(); // base != 0 here (0 passes the mask)
+    info!(
+        "REBAR: REFUSED before write - BAR1 base {base:#x} is not {size:#x}-aligned \
+         (largest power-of-two factor {max_align:#x}); target size_idx {size_idx} \
+         ({} MiB) would be truncated by the hardware and hang the handoff. \
+         No write performed (advertisement and control both untouched). \
+         Pick an aligned target (base factor) or move the base at the VBIOS/BIOS layer",
+        1u64 << size_idx
+    );
+    Err(TxError::EInval)
+}
+
 /// \tx-rebar rung 1/2 pair - MMIO route (2026-11-24 bench line): the
 /// GA102 FB-size override (config 0x610 = BAR0 0x88610 through the XVE PRI
 /// page; mask 0xF80 value 0xC80 - proven on TU106, one write opens the
@@ -2336,6 +2353,11 @@ pub fn run_rebar_mmio(gpu: &TxGpu, size_idx: u32, adv_field: u32) -> Result<(), 
         if write_adv { alloc::format!("(top size_idx {})", adv_field as i32 - 2) } else { alloc::string::String::from("SKIPPED (0)") },
         if write_sel { alloc::format!("size_idx {size_idx} = {} MiB aperture", 1u32 << size_idx) } else { alloc::string::String::from("size_idx SKIPPED (0)") }
     );
+    let bar1_lo = gpu.pci.config_read_u32(0x14);
+    let bar1_hi = gpu.pci.config_read_u32(0x18);
+    let bar1_base = ((bar1_hi as u64) << 32) | u64::from(bar1_lo & 0xffff_fff0);
+    info!("REBAR: BAR1 base {bar1_base:#x} (cfg 0x14={bar1_lo:#010x} 0x18={bar1_hi:#010x})");
+    rebar_check_target(bar1_base, size_idx)?;
     let old_fb = gpu.read32(FB_OFF)?;
     info!("REBAR: mmio 0x88610 read {old_fb:#010x} (pre-write)");
     let new_fb = if write_adv { (old_fb & !FB_MASK) | fb_val } else { old_fb };
@@ -2431,6 +2453,12 @@ pub fn run_rebar_ecam(loc: (usize, usize, usize, usize), size_idx: u32) -> Resul
     info!("REBAR-ECAM: device config at {dev_base:#x} (bus {bus} dev {dev} fn {fun})");
     let rd = |off: u32| unsafe { core::ptr::read_volatile((dev_base + off as u64) as *const u32) };
     let wr = |off: u32, v: u32| unsafe { core::ptr::write_volatile((dev_base + off as u64) as *mut u32, v) };
+
+    let bar1_lo = rd(0x14);
+    let bar1_hi = rd(0x18);
+    let bar1_base = ((bar1_hi as u64) << 32) | u64::from(bar1_lo & 0xffff_fff0);
+    info!("REBAR-ECAM: BAR1 base {bar1_base:#x} (cfg 0x14={bar1_lo:#010x} 0x18={bar1_hi:#010x})");
+    rebar_check_target(bar1_base, size_idx)?;
 
     let old_fb = rd(0x610);
     info!("REBAR-ECAM: cfg 0x610 read {old_fb:#010x} (pre-write)");
