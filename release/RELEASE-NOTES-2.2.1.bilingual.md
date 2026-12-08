@@ -14,7 +14,7 @@
 
 **修复**：`164b1f8` 整体退役该回退——它结构上永远不可能成功（外层独占未释放），现场也没有一块盘通过它成功过。盘上仍带 `\usbroot\` 的形态现在由 `main.rs` 的 family-asset 预检点名（"assets are NOT at this stick's volume root … copy the CONTENTS"），随后跳过该卡，**不在错误位置尝试事务、不写任何寄存器**。
 
-**现场状态**：#242 报告者用退役后的 main 自建包已取得 Linux `VERDICT: UNLOCKED`（PLM/SS0/SS1 全对）；Windows 侧回锁是 **RTD3 运行时 D3** 的另一机制（ssdiag 自报 `RTD3 policy = absent` + canary cleared），不是 usbroot 回退。其余 Insyde 机（#327/D#297/#198）待回传复测，但机制同一。
+**现场状态**：#242 报告者先用退役后的 main 自建包取得 Linux `VERDICT: UNLOCKED`（PLM/SS0/SS1 全对），同一包的 Windows 侧回锁（ssdiag 自报 `RTD3 policy = absent` + canary cleared，符合 **RTD3 运行时 D3** 特征）；随后用**官方 v2.2.1** 复测，Linux 与 Windows 均 `UNLOCKED`（2026-12-08，issue 已闭环）。两次运行并非受控 A/B（显示模式、冷/热/S4 引导、RTD3 键状态、自建 commit 与资产来源均未固定），因此不把自建包的 Windows 回锁归因于 usbroot 修复或 loader 版本；交接挂死本身已由 v2.2.1 修复。其余 Insyde 机（[#327](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/327)/[D#297](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/297)/[#198](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/198)）待回传复测，但机制同一。
 
 **行动**：2.2.0 用户若属于上述机型，换 `BOOTX64.EFI.2.2.1` 即可；**不再建议停留在 v2.1.5**。Windows 回锁按 FAQ 的 RTD3 两条路处理（Nvidia-only 显示模式 + 正确的显示适配器键下 `EnableRuntimePowerManagement=0`）。
 
@@ -33,14 +33,14 @@
 3. v2.1.11 自己的 `falcon_dma_unblock` 就在 `falcon_reset` 之后写并读回 `base+0x10c`；#277 的 GA107 在同一代码上全链成功——**切换后 DMACTL 可读，已经由 2.1.11 在 GA107 上现场证明**。
 4. `c560b5e` 只把同一个轮询整体移到 BCR 切换块之后；切换前仍只有 HWCFG2 等待、`hwcfg` 读取与 BCR 读写，这些寄存器在锁定态下均可读（#329 日志已证）。Turing 的 `switch_to_falcon=false` 路径先 park BCR 并 stall 10 ms，覆盖 PR #294 实测的 ~20 µs scrub 窗口；轮询仍在首次 ucode 写入之前。五个复位调用点全部覆盖。
 
-**验证**：`cargo xt` 全绿，sim 库 175 项含新增因果对 **t47**（修复顺序 → 切换解锁 → 轮询读真值 → 全链绿）与 **t48**（旧顺序 → `poll inaccessible reg=0x84010c last=0xbadf5620` → 阶段 EIO）。`cargo efi-tx` 编译绿。现场复测构建 `2.2.1-329fix-diag.efi`（同 loader 代码，banner 自报）挂在 [v2.1.10-diag.1](https://github.com/physicsdolphin/nv-uefi-unlocker/releases/tag/v2.1.10-diag.1)，**#329 报告者尚未回传结果**；本正式版不把"现场已绿"写成既成事实。
+**验证**：`cargo xt` 全绿，sim 库 175 项含新增因果对 **t47**（修复顺序 → 切换解锁 → 轮询读真值 → 全链绿）与 **t48**（旧顺序 → `poll inaccessible reg=0x84010c last=0xbadf5620` → 阶段 EIO）。`cargo efi-tx` 编译绿。**#329 报告者已用官方 v2.2.1 复测成功**：两次 Falcon reset 通过、FWSEC/WPR2 verified、选择子过 PCIe FLR 与 Windows 驱动 init；FP16 14.25→23.61、BF16 13.13→24.52、TF32 6.08→11.80 TFLOPS，数值精度与 stock 一致。Secure Boot + BitLocker 复现走 FAQ **路线 B（MOK + shim，key enrollment）**：固件 `db` 只验微软签名 shim，shim 用 `MokList` 的用户 MOK 验 loader；`PK/KEK/db/dbx` 未变，Secure Boot 保持开启，BitLocker 未挂起。现场记录与复现包摘要见 `docs/evidence/issue329-ga107-dmactl-lock/`。
 
 **行动**：30 系用户（尤其 GA107/RTX 3050 6GB）换 `BOOTX64.EFI.2.2.1`。预期日志：`Falcon reset: BCR before = 0x00000110` → `BCR after switch = 0x00000001` 出现在 DMACTL 轮询之前；不再出现 `0x11010c`/`0x84010c` 的 `0xbadf5620`；事务继续到 `fwsec ok (WPR2 verified)` → booter → 选择子读回。
 
 ## 三、2.2.0 → 2.2.1 的其余 loader 增量（均非默认行为变更）
 
 - `\tx-tolerate-spin.txt`（#286）：booter 卡在 starved read-type service doorbell、但 pre-FLR 读回显示 PLM 写已落地时，显式选择跳过紧急 FLR、把解锁和 release 交给 OS；**marker 才启用，默认关**。
-- **tx-rebar 整除守卫 + 写前 BAR1 读回（D#324）**：`mmio`/`ecam` 两条路由在**任何写之前**读回 BAR1 base（cfg `0x14`/`0x18`），目标 aperture 必须**整除**基址（`base & (size-1) == 0`）；不满足立即 `REBAR: REFUSED` 并打印基址及其最大 2 的幂因子，**广告和控制零写**。D#324 的 `0x50000000`（5×256M）在 2G 目标下被硬件截到 0，旧实现只读回控制寄存器，所以 "readback-verified" 通过、交棒才挂；新守卫把识别提前到写前。只在 tx-rebar 臂生效；父桥窗口容量仍未读回——基址对齐通过但窗口不足的机器仍可能失败（`docs/tx-ini.md` 已注明）。
+- **tx-rebar 整除守卫 + 写前 BAR1 读回（[D#324](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/324)）**：`mmio`/`ecam` 两条路由在**任何写之前**读回 BAR1 base（cfg `0x14`/`0x18`），目标 aperture 必须**整除**基址（`base & (size-1) == 0`）；不满足立即 `REBAR: REFUSED` 并打印基址及其最大 2 的幂因子，**广告和控制零写**。[D#324](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/324) 的 `0x50000000`（5×256M）在 2G 目标下被硬件截到 0，旧实现只读回控制寄存器，所以 "readback-verified" 通过、交棒才挂；新守卫把识别提前到写前。只在 tx-rebar 臂生效；父桥窗口容量仍未读回——基址对齐通过但窗口不足的机器仍可能失败（`docs/tx-ini.md` 已注明）。
 - POST-BOOT WITNESS-TU10X：`0x1480-0x148c` 复位见证读回（诊断）。
 - #286 pre-FLR ss readback：booter 失败路径在 emergency FLR 之前补一次选择子读回（诊断）。
 - maker/资产工具按 2.2.1 重建；`falcgen 0.3.1` 与 Secure Boot 制证脚本均与 2.2.0 逐字节相同（哈希一致）。
@@ -71,8 +71,8 @@
 
 ## 六、已知问题与边界
 
-- **Windows 交棒后回锁（RTD3，另一机制）**：EFI 解锁真实生效、进入 Windows 后被 runtime D3 清掉；#242 的 Linux `UNLOCKED` 与 Windows `NOT_UNLOCKED` 是同机同流程的干净对照。按 FAQ 的回锁节处理（Nvidia-only + `EnableRuntimePowerManagement=0`），不要归因于本版 loader。
-- **S4 休眠**：rebar 态挂死仍倾向为维护者台架特例；纯 SS 解锁休眠不受影响。
+- **Windows 交棒后回锁（RTD3/电源事件，另一机制）**：EFI 解锁真实生效，进入 Windows 后可能被 runtime D3 或一次平台电源/恢复事件清掉；判据是 ssdiag 的 `POWER: RTD3 policy` 与 canary。按 FAQ 的回锁节处理（Nvidia-only + 正确的显示适配器键下 `EnableRuntimePowerManagement=0`）。#242 的自建包曾出现 Windows 回锁，但官方 v2.2.1 在同机 Linux/Windows 均 `UNLOCKED`；两次运行未控制显示模式、冷/热/S4 引导与 RTD3 键状态，因此单次回锁不应直接归因于 loader 版本。维护者台架（G614JV，AD107，混合模式）也观察到冷重启解锁、休眠恢复不解锁——易失解锁会被恢复路径/电源事件清掉，loader 只在引导路径上重放。
+- **S4 休眠**：rebar 态挂死仍倾向为维护者台架特例；纯 SS 解锁休眠不受影响（此处指不挂死；保留性见上一条——G614JV 混合模式休眠恢复不保留解锁）。
 - **TU11x（GTX 16 系）**：legacy/GSP 两态 OS 接受度仍待 16 系硅验证；six-witness 判别式不受影响。
 - **EBUSY 拒绝路径**保持暗交棒（刻意设计：无 FLR、无 MMIO 写）。
 - 若某台 Insyde 机在 2.2.1 上仍交接挂死，说明还有第二机制，请附 `loader.log`；若 GA107 仍出现 `0xbadf5620` EIO，也请附完整日志——读回是唯一判据。
@@ -102,7 +102,7 @@ Assets: `BOOTX64.EFI.2.2.1` (TX transaction build), `BOOTX64.EFI.readonly.2.2.1`
 
 **Fix**: `164b1f8` retires the retry entirely. It could never succeed structurally (the outer exclusive open was still held), and no stick in the field ever succeeded through it. A stick that still carries the folder one level down is now named by the family-asset precheck in `main.rs` ("assets are NOT at this stick's volume root … copy the CONTENTS"); the card is then skipped, **no transaction is attempted at the wrong location and no register is written**.
 
-**Field status**: the #242 reporter's self-built main (retry retired) reached Linux `VERDICT: UNLOCKED` (PLM/SS0/SS1 all correct). The Windows relock is a separate **RTD3 runtime-D3** mechanism (ssdiag itself reports `RTD3 policy = absent` + canary cleared), not the usbroot retry. The other Insyde machines (#327/D#297/#198) have not yet returned retests, but the mechanism is the same.
+**Field status**: the #242 reporter's self-built main (retry retired) first reached Linux `VERDICT: UNLOCKED` (PLM/SS0/SS1 all correct), while the same build's Windows side relocked; ssdiag reported `RTD3 policy = absent` + canary cleared, matching **RTD3 runtime D3**. He then retested the **official v2.2.1**: both Linux and Windows read `UNLOCKED` (2026-12-08; issue closed). The two runs were not a controlled A/B — display mode, cold/warm/S4 boot, RTD3 key state, and the self-build commit/asset provenance were all uncontrolled — so we do not attribute the self-build's Windows relock to the usbroot fix or to the loader version. The handoff hang itself is fixed by v2.2.1. The other Insyde machines ([#327](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/327)/[D#297](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/297)/[#198](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/198)) have not yet returned retests, but the mechanism is the same.
 
 **Action**: users on 2.2.0 with these machines only need to replace `BOOTX64.EFI` with `BOOTX64.EFI.2.2.1`; **staying on v2.1.5 is no longer the recommendation**. For the Windows relock, follow the FAQ's RTD3 routes (Nvidia-only display mode + `EnableRuntimePowerManagement=0` under the correct display-adapter key).
 
@@ -121,14 +121,14 @@ Assets: `BOOTX64.EFI.2.2.1` (TX transaction build), `BOOTX64.EFI.readonly.2.2.1`
 3. v2.1.11's own `falcon_dma_unblock` already wrote and read back `base+0x10c` right after `falcon_reset`; #277's GA107 completed the full chain on that code — **post-switch DMACTL readability on GA107 was already field-proven by 2.1.11 itself**.
 4. `c560b5e` moves only that poll after the BCR switch block. Before the switch there are still only the HWCFG2 wait, the `hwcfg` read and the BCR reads/writes — all readable under the lock (the #329 log shows this). The Turing `switch_to_falcon=false` path parks BCR and stalls 10 ms, covering the ~20 µs scrub window measured in PR #294; the poll stays before the first ucode write. All five reset call sites are covered.
 
-**Verification**: `cargo xt` is green; the sim library has 175 tests including the new causal pair **t47** (fixed order → switch releases the lock → poll reads a real value → full-chain green) and **t48** (old order → `poll inaccessible reg=0x84010c last=0xbadf5620` → phase EIO). `cargo efi-tx` builds. The field retest build `2.2.1-329fix-diag.efi` (same loader code, self-reporting banner) is attached to [v2.1.10-diag.1](https://github.com/physicsdolphin/nv-uefi-unlocker/releases/tag/v2.1.10-diag.1); **the #329 reporter has not returned a result yet**, so this release does not claim field-green.
+**Verification**: `cargo xt` is green; the sim library has 175 tests including the new causal pair **t47** (fixed order → switch releases the lock → poll reads a real value → full-chain green) and **t48** (old order → `poll inaccessible reg=0x84010c last=0xbadf5620` → phase EIO). `cargo efi-tx` builds. **The #329 reporter has since confirmed the official v2.2.1 on the same machine**: both Falcon resets passed, FWSEC/WPR2 verified, the selectors survived the PCIe FLR and Windows driver init; FP16 14.25→23.61, BF16 13.13→24.52, TF32 6.08→11.80 TFLOPS, numerics identical to stock. The Secure Boot + BitLocker reproduction uses FAQ **Route B (MOK + shim, key enrollment)**: the firmware `db` verifies the Microsoft-signed shim only, the shim verifies the loader with the user's MOK in `MokList`; `PK/KEK/db/dbx` untouched, Secure Boot stays on, BitLocker stays on. Field record and reproduction-package summary: `docs/evidence/issue329-ga107-dmactl-lock/`.
 
 **Action**: 30-series users (especially GA107/RTX 3050 6GB) should replace `BOOTX64.EFI` with `BOOTX64.EFI.2.2.1`. Expected log: `Falcon reset: BCR before = 0x00000110` → `BCR after switch = 0x00000001` **before** any DMACTL polling; no `0xbadf5620` at `0x11010c`/`0x84010c`; the transaction proceeds to `fwsec ok (WPR2 verified)` → booter → selector readback.
 
 ## 3. Other loader increments from 2.2.0 to 2.2.1 (no default-behavior change)
 
 - `\tx-tolerate-spin.txt` (#286): when the booter wedges on a starved read-type service doorbell but the pre-FLR readback shows the PLM write landed, explicitly skip the emergency FLR and hand the unlock + release to the OS; **marker-only, default off**.
-- **tx-rebar divisibility guard + pre-write BAR1 readback (D#324)**: both the `mmio` and `ecam` routes read BAR1 base (cfg `0x14`/`0x18`) **before any write**, and the target aperture must **divide** the base (`base & (size-1) == 0`); otherwise they emit `REBAR: REFUSED`, log the base plus its largest power-of-two factor, and leave **advertisement and control completely untouched**. D#324's `0x50000000` (5×256M) was floored to 0 by a 2G target while the old implementation only read the control register, so "readback-verified" passed and the handoff hung; the guard moves the identification before the write. Active only in the tx-rebar arm; the parent-bridge window capacity is still not read — a base-aligned but window-starved machine can still fail (noted in `docs/tx-ini.md`).
+- **tx-rebar divisibility guard + pre-write BAR1 readback ([D#324](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/324))**: both the `mmio` and `ecam` routes read BAR1 base (cfg `0x14`/`0x18`) **before any write**, and the target aperture must **divide** the base (`base & (size-1) == 0`); otherwise they emit `REBAR: REFUSED`, log the base plus its largest power-of-two factor, and leave **advertisement and control completely untouched**. [D#324](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/324)'s `0x50000000` (5×256M) was floored to 0 by a 2G target while the old implementation only read the control register, so "readback-verified" passed and the handoff hung; the guard moves the identification before the write. Active only in the tx-rebar arm; the parent-bridge window capacity is still not read — a base-aligned but window-starved machine can still fail (noted in `docs/tx-ini.md`).
 - POST-BOOT WITNESS-TU10X: `0x1480-0x148c` reset-witness readback (diagnostic).
 - #286 pre-FLR ss readback: one extra selector readback before the emergency FLR on the booter failure path (diagnostic).
 - Maker/asset tools rebuilt at 2.2.1; `falcgen 0.3.1` and the Secure Boot certificate scripts are byte-identical to 2.2.0 (same hashes).
@@ -159,8 +159,8 @@ Assets: `BOOTX64.EFI.2.2.1` (TX transaction build), `BOOTX64.EFI.readonly.2.2.1`
 
 ## 6. Known issues and boundaries
 
-- **Windows relock after handoff (RTD3, a different mechanism)**: the EFI unlock is real, but Windows runtime D3 clears it; #242's Linux `UNLOCKED` and Windows `NOT_UNLOCKED` are a clean same-machine/same-flow comparison. Follow the FAQ's relock section (Nvidia-only + `EnableRuntimePowerManagement=0`); do not attribute it to this loader.
-- **S4 hibernate**: the rebar-state hang still looks bench-specific; pure-SS hibernate is unaffected.
+- **Windows relock after handoff (RTD3 / power event, a different mechanism)**: the EFI unlock is real, but Windows runtime D3 or a platform power/resume event can clear it; use the ssdiag `POWER: RTD3 policy` and canary lines as the discriminator. Follow the FAQ's relock section (Nvidia-only + `EnableRuntimePowerManagement=0` under the correct display-adapter key). #242's self-built package showed a Windows relock, but the official v2.2.1 read `UNLOCKED` on both Linux and Windows on the same machine; the runs did not control display mode, cold/warm/S4 boot, or RTD3 key state, so a single relock should not be attributed to the loader version. The maintainer bench (G614JV, AD107, hybrid mode) also sees cold reboot unlock but hibernate-resume no unlock — the volatile unlock is cleared by the resume/power path, and the loader only replays it on the boot path.
+- **S4 hibernate**: the rebar-state hang still looks bench-specific; pure-SS unlock hibernate is unaffected (meaning no hang; for retention see the previous bullet — G614JV hybrid mode does not retain the unlock across hibernate resume).
 - **TU11x (GTX 16 series)**: legacy/GSP OS acceptance still awaits 16-series silicon; the six-witness discriminator is unaffected.
 - **EBUSY refusal path** keeps the dark handoff (deliberate: no FLR, no MMIO writes).
 - If an Insyde machine still hangs on 2.2.1, that means a second mechanism — attach `loader.log`. If a GA107 still reports `0xbadf5620` EIO, attach the full log; readback is the only verdict.
