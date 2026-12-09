@@ -124,6 +124,8 @@ TU116 同样没有可用的平栈原语：全镜像 `mov $sp` 只有 `0x104` 的
    字节相同的派发/帧阵）+ frame 6 pc = `0x7E62` 的 stock 完成继承。
    FIELD-UNPROVEN：尚无 TU11x 硅片轮；下一轮判据 = WITNESS 六写落地 +
    `mbox0`（记录用）+ Windows GSP 接受，失败回卷语义照旧。
+   **2026-12-09 现场回卷（§8）**：TU117 1f83 上该 stock 完成段读型 service
+   doorbell 饥饿、5 s 不 HALT——"继承完成段"要求 servicer 在位。
 4. 旧 Cascade（frame 6 → `0x7E9A` 尾巴）退役：它跳过 `0xD66`/`0xCCB`/`0xD27`
    的整段 PRI/service 释放，是 TU116 版的 stocktail，不再作为默认。
 
@@ -137,3 +139,66 @@ TU116 同样没有可用的平栈原语：全镜像 `mov $sp` 只有 `0x104` 的
   的证据级别从 interp 抬到实测。
 - 本分析只覆盖 TU102/TU116；GA102/AD102 的完成段行号来自 `synth.rs` 的
   金标注释与 2026-11-30/12-02 的推导记录，未在本文重新反汇编。
+
+## 8. 2026-12-09 现场回卷：读型完成段在 TU11x 硅上饥饿 → 写型终端
+
+**现场结果（#286，TU117 1f83）**：e33c2c23 上盘、hash 核对通过，但 booter
+5 s 不 HALT（`0x840100` mask `0x10` 轮询超时）→ loader `ETimeout`、
+`booter-wait unwind` 复原原厂签名、原厂态交棒。对比同一张卡上的 c79208ac
+（0x7E9A park 尾）：它能干净 halt、解锁存活、驱动 Code 43——**单字 0x7E62
+修正在 TU11x 硅上把"能停"换成了"不停"**。
+
+**机制**：0x7E62 → `lcall 0xD66` → `0xCCB` → `0xD27` 这条 stock 完成段
+含**读型** service 查询（`0xD100←0x18E04` 表头读、`0xCCB` 的 selector 读、
+D27 的 read-verify）。pre-driver 窗口里 TU11x 没有 servicer 应答这些
+doorbell（报告人实测：读型 doorbell 饥饿，`0x840100` HALTED 永不置起）；
+interp 用 `--param 0x8e04=1` 显式 seed 表头，恰好绕过了硅片上最关键的
+未知量——payload 的签名 DMA 填充覆盖 DMEM `0x800..0x10000`，`0x8E04`
+在硅上读到的是 fill `0x19C` 而非 1。**stock 完成段的可继承性依赖
+servicer 在位，这条在 TU11x pre-driver 窗口不成立。**
+
+**写型终端（`--gate four-d27`）**：把 release 缩到 0xD27 的两笔
+**write-type** submit（`0xB9C`，fire-and-forget）：
+`D200=0 → D100=0x8E18`、`D200=0xC2 → D100=0x8E08`，随后
+`0xCBD` token → `0x1CDD` 发布器 → `0x7EC6 exit`。不读表头、不等 ACK。
+TU102 stackpivot 的 FIELD-GREEN 先例（写型 0xD27 被 GSP 接受）是它的
+证据基础：驱动要的是那几笔写本身，不是 drain 完成。
+
+**第二轮（0.3.2）的失败：FF40-$r2 派发未开火。** 0.3.2 的 two-d27
+（`ed6e294a`）沿用了 six-direct 的 FF40-$r2 入口布局（`0xF938` 留 fill、
+V1@`0xF944`、A1@`0xF948`）。TU117 实机：`mbox0=0x47`、`plm=0xffffff8f`、
+不 halt。0x47 是 `__stack_chk_fail` 路径（0x7BA6 写 0x47 后 0x7B9E 自旋）：
+派发确实跳进了写体，但 r3 是 fill 而非 0x6140，第一次 canary 检查失败，
+write 1 不落地——FF40 在 2026-12-01 就已被 TU106 round #4 证伪，0.3.2
+复用了它。
+
+**sim 盲区**：`detect_lane` 对 FF40 分支硬编码 `r3=0x6140`，而硅上该槽位
+是 fill；interp 因此从未跑过 canary-fail。修复：FF40 分支改为
+`r3 = w(0xF938)`，sim 现在默认复现 `mbox0=0x47` + `0x7B9E` 自旋（与场测
+逐字同形）。这条与 `0x8E04` seed 是同一类错误：**sim 把"载荷没种下的
+寄存器"补成了理想值**。
+
+**修复（0.3.3）**：two-d27 / four-d27 与 tu11x six 统一重锚到**场证 $r3
+入口**（与 V67 fill-sled 同布局：r3@`0xF938`、V1@`0xF940`、A1@`0xF944`、
+pc@`0xF94C`）。新 sha：
+
+| 载荷 | 写集 | sha256 | 全读饿死 sim |
+|---|---|---|---|
+| two-d27 | PLM + WPR2_HI（= e33c2c23 写集） | `a09fd699…` | halt @0x7EC6，667 步，mbox0=0 |
+| four-d27 | PLM + SS0 + SS1 + WPR2_HI | `65688370…` | halt @0x7EC6，1047 步，mbox0=0 |
+
+two-d27 仍是对 e33c2c23 最干净的对照：写集逐字相同；变化是终端（自旋
+completion → 写型 release）**和**入口契约（FF40 → $r3）。后者不是新变量：
+它就是把 four 车道接到 fill-sled 已经开火的那条派发上。four 车道的
+低位栈（sp=`0xFF50`，终端 sp=`0xFFC0`）与 fill-sled 的 live frame 是同一个
+pop（DMEM `0xFF38` 帧），重锚后不存在"几何越顶"问题；D27 帧在 `0xFFC0`
+以下闭合。six gate 的入口也重锚了，但它的 stock-completion 终端仍
+FIELD-DEAD（读型 doorbell），所以 six 仍是研究载荷。
+
+**判据与分流**：若 two-d27（0.3.3）被驱动接受 → "四笔写本身足够"成立，
+修复定谳；若仍 Code 43 → 说明 TU11x 的 release 需要 servicer 真正 consume
+（GSP-RM 在位），pre-driver 窗口结构性不可完成，需换路线（驱动 init 后补
+release 或在 GSP-RM 起来后重放）。回归：`tests/sim_lane.rs`
+（`tu11x_four_d27_pins_write_only_terminal` +
+`detected_tu11x_d27_walks_green_under_read_starvation` +
+`detected_tu11x_ff40_entry_reproduces_the_canary_fail`）。

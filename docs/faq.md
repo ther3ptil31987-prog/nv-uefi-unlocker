@@ -4,7 +4,7 @@
 
 - [什么是 UEFI / DXE / 链式引导？（背景概念）](#uefi-primer)
 - [USB 文件和高级选项怎么放？](#usb)
-- [Turing 为什么要先启用 GSP？](#turing)
+- [Turing 还需要先启用 GSP 吗？](#turing)
 - [混合输出、重启和休眠有什么区别？](#display)
 - [Linux 日志全绿，为什么没有提升？](#linux)
 - [解锁成功、性能却没有提升，怎么判断还会不会有收益？](#gain)
@@ -143,17 +143,21 @@ U盘根\
 - **`bcdedit /application BOOTAPP` 不能加载本 loader（[#326](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/326) 实测，2026-12-06）**：BOOTAPP 只接受 `subsystem = 16`（WINDOWS_BOOT_APPLICATION，memtest.efi 一类）；本 loader 是 `subsystem = 10`（EFI_APPLICATION），bootmgr 启动时报 `0xc000007b`（镜像本身 SHA-256 与官方一致）。免 U 盘/ESP 驻留请走**固件 `Boot####`**：用 `SetFirmwareEnvironmentVariableEx`（需 `SeSystemEnvironmentPrivilege`）复用现有 Windows 项的 HD 节点、改 FilePath 为新 loader，新建 `Boot####` 并插 BootOrder 首位（#326 的 Insyde 1.07.09 允许新建；bailu974 的机器拒建新项，只能改写 `Boot0000` 并留 `Boot2001` 兜底）。D#249 的 `bcdedit /copy {bootmgr}` 路线不是 BOOTAPP，报告可用，但与固件项是两条不同机制。
 - 为什么不提供自动化脚本：多数用户的认知是"引导分区炸了=工具的锅"；缩容场景千差万别（双系统/跨盘引导/btrfs、zfs 等不支持在线缩容的文件系统），工具面强行覆盖全部存储拓扑有真实的数据安全风险。**策略：教程可查（如上）、自动化不做、允许下游 fork 提供自动化脚本并互链。**
 
-异机制盘先显式指定 `-Family`（或用 `-Family all`）；**目标机同机有多个代际时必须把代际逗号并列**（如 `-Family 30,40`）或直接 `-Family all`，单代盘会让其余代的卡在启动时被跳过（`loader.log` 有专门一行点名缺哪一族并给重建命令）。Turing 检查不适用时可用 `-SkipGspCheck` / `--skip-gsp-check` 跳过制盘机检查，但目标机仍须满足 GSP 前置。离线 Turing 引导归档 `gsp_rm_boot_dbg.bin` 用 `-ProvenBlob` / `--proven-blob` 指定；长度和 hash 校验仍有效。下载或校验失败时不要换版本或绕过检查。Windows PowerShell TLS 下载失败时可用 WSL / Git Bash 运行 bash maker。
+异机制盘先显式指定 `-Family`（或用 `-Family all`）；**目标机同机有多个代际时必须把代际逗号并列**（如 `-Family 30,40`）或直接 `-Family all`，单代盘会让其余代的卡在启动时被跳过（`loader.log` 有专门一行点名缺哪一族并给重建命令）。Turing 检查不适用时可用 `-SkipGspCheck` / `--skip-gsp-check` 跳过制盘机检查；**目标机的 GSP 模式已不再是硬前置**（small-WPR 下 legacy/CPU-RM 也接受），但若走 GSP 路径仍以目标机运行态为准。离线 Turing 引导归档 `gsp_rm_boot_dbg.bin` 用 `-ProvenBlob` / `--proven-blob` 指定；长度和 hash 校验仍有效。下载或校验失败时不要换版本或绕过检查。Windows PowerShell TLS 下载失败时可用 WSL / Git Bash 运行 bash maker。
 
 **中国大陆网络与下载源**（2026-11-08 更新）：`raw.githubusercontent.com` 被阻断，Turing 引导归档的抓取会自动依次回退到 jsDelivr CDN 与代理传输（同一对象，钉定 SHA-256 逐字节把关）。`nvidia-utils` 输入自 2026-11-08 起是**源组自动回退**（[#212](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/212)：CachyOS 归档是每包约三版的滚动窗口，钉定的 610.43.03 已被挤出窗口 404）：**Arch 官方归档（永久，版本不清除）→ 第一方 NVIDIA `.run` 安装器（XFree86 树只增不删，us/tw/jp 多区域节点同字节）→ CachyOS 旧容器（仅作字节缓存还魂通道）**，三者内含的 GSP 固件逐位一致——内容寻址闸只认内层 ELF 的钉定 SHA-256。`-UtilsSource arch|run|cachyos`（bash 版 `--utils-source`）可钉定单一路线；全部失败时报告会列出每个源、其 URL 与钉定哈希。任何钉定文件都可以离线获得后直接放进 `inputs/`（哈希匹配即接受）——这是官方认可的离线路径。某传输源失效时不要换**版本**（钉定哈希按容器字节算，610.57/615.x 容器字节不同即不命中），换**源**或离线投放皆可。**但解锁本身对 GSP 版本不挑**——按世代限定：图灵谱系（`gsp_tu10x`）525–621 全跨度（16.7–37.1 MB）已在 TU106 台架实测全链解锁；**各代 GSP 只用于本代卡**（40 系/AD10x 走 `gsp_ga10x.bin` 的 `fwsignature_ad10x` 段，其兼容下限=40 系起家的最早 GSP）。GSP 只是砸开 FEAT 门的工牌，机制与边界详见 [docs/gsp-compatibility.md](gsp-compatibility.md)（英文版 [gsp-compatibility.en.md](gsp-compatibility.en.md)）。
 
 <a id="turing"></a>
 
-## Turing 为什么要先启用 GSP？
+## Turing 还需要先启用 GSP 吗？
 
-**2026-11-30 更新（rc11 起）**：GSP 前置已随 small-WPR 默认化**降级为推荐项而非硬前置**——WPR 几何改为 Cyridd 40HX 小堆配方（960 KiB heap）后，TU106 台架上 legacy（`EnableGpuFirmware=0`，`GSP Firmware: N/A`）接受了解锁终态（**attempt8：系统内验证**，不关门链 + small-WPR，无 Code 43/TDR，FEAT 门开终态跨 legacy init 存活，FP16 GEMM 57.5 TFLOPS 满速带端到端）。此前"legacy 初始化 TDR/Code 43"的实测矩阵全部产生于大 WPR 几何——拒绝是**大堆放置**的经验现象，与门形态无关。保留项：40HX/CMP 无显示口，legacy 在显示卡上的显示初始化路径仍需逐机确认；`EnableGpuFirmware=1` 仍是经过最多实机验证的默认路径，回归对照用 `\tx-big-wpr.txt`（或 tx.ini `wpr = big`）恢复 driver-exact 大堆。
+**结论（2026-12-03 起）：不需要。** small-WPR（960 KiB 堆，2.2.0 起 Turing 默认）下，**legacy RM（`EnableGpuFirmware=0`）与 GSP-ON 都接受解锁终态**。20 系（TU10x）的可用组合：
 
-**2026-12-02 勘误（证据级别 + 新反例）**：旧稿"GSP-ON 与 legacy 都一次接受"里的 GSP 一半**只有交棒级证据**——attempt7 的 GSP-ON + small-WPR 记录是"Windows 链回；GSP-ON 交棒照常活"，没有系统内 ssdiag；系统内已验证的 GSP 接受全部是**大 WPR**（issue278：2060 12GB `1f03`，621.24，`WprMeta off=0x2f8400000`，系统内 `VERDICT UNLOCKED`；以及 #12/#103/#125/#240 的大-WPR 台面）。同日 TU106 台架首次把 **small-WPR + GSP-ON** 送进系统（六写 stocktail 真写集）：loader 全绿（六写读回 + mbox0=0 + HALT），Windows 拒收 → 级联 TDR → FEAT 洗回厂（[evidence](evidence/tu106-six-plm-m3-1202/report.md)）。当前无法区分是 **small-WPR×GSP** 还是**六写载荷终端**（其 stocktail 跳过了 0xD27 PRI 清理，正是 round #9 报告预警的“真写后驱动接管异常”嫌疑）——**同日 B 轮判别已闭合**：同一 GSP+small 栈、仅把载荷换回 field-proven 10 写 pivot 链（`2036fd08…`，完整 `0xD27` 清理 + INV_INS 收尾）→ Windows 接受（[round-b 日志](evidence/tu106-six-plm-m3-1202/round-b-10w-gsp-small-GREEN.log)）。**B' 轮（pivot-6w-nofill `f7cd0778`，同六写实写集 + pivot 完整 `0xD27` 终端）随后系统内绿**（[round-b' 日志](evidence/tu106-six-plm-m3-1202/round-b-prime-pivot-6w-nofill-GREEN.log)）——写集无罪、`0xD27` 终端被 GSP 接受，嫌疑收敛到六写 stocktail 的终端。**B''-stackpivot 单变量轮 2026-12-03 系统内绿**（[evidence](evidence/tu106-six-stackpivot-1203/report.md)）：`six-stackpivot`（FF38 派发逐字节保留、第六写搬二次栈、补全 `0xD27` 四笔清理）被 GSP 接受，且与失败轮仅 68 字节之差（全在终端区）——**H2 定谳：缺失的 `0xD27` PRI 清理是唯一根因**。TU102 的 `--gate six` 自 2026-12-03 起默认输出 stackpivot；stocktail 终端降为历史对照（真写集勿用）。实践指引：GSP 台架可用 small-WPR + 六写 stackpivot。
+- **small-WPR + legacy RM**：stock 尾（六写 stocktail）/ 六写 pivot 尾（six-stackpivot）/ 纯 pivot（10 写 pivot）三种载荷终端均可用（六写+stock+legacy 的接受可反推默认+legacy 也可接受）；
+- **small-WPR + GSP**：纯 pivot / 六写 pivot 尾可用；**六写 stocktail 终端勿用**——它跳过 `0xD27` PRI 清理，系统内拒收 → 级联 TDR → FEAT 洗回厂（2026-12-02 H2 定谳；`--gate six` 自 2026-12-03 起默认输出 stackpivot）；
+- **大 WPR + legacy**：旧矩阵 TDR/Code 43；回归对照用 `wpr = big`。
+
+依据：attempt8（legacy 系统内接受）、[six-plm-m3-1202](evidence/tu106-six-plm-m3-1202/report.md)（stocktail 失败 + B/B' 判别）、[six-stackpivot-1203](evidence/tu106-six-stackpivot-1203/report.md)（B'' 单变量定谳）。GSP 仍是验证面最宽的推荐路径；下方脚本只在选择 GSP 时需要。
 
 GSP-ON 路径（推荐，验证面最宽）——管理员 PowerShell：
 
@@ -163,7 +167,7 @@ GSP-ON 路径（推荐，验证面最宽）——管理员 PowerShell：
 
 源码树中的脚本为 `tools\windows\enable-turing-unlock.ps1`。脚本仅为 Turing 显示设备设置 `EnableGpuFirmware=1`；加 `-Remove` 可撤销。**必须重启**，休眠恢复不会重新初始化驱动。
 
-maker 会检查注册表开关和 `nvidia-smi -q` 中的 GSP 固件运行态：不满足时给出醒目警告但不阻塞制盘——**目标机**的 GSP 模式才是关键，制盘机状态不构成门槛。制盘机侧的卡检测先读驱动的绑定设备列表（`Services\nvlddmkm\Enum`），维修平台换卡残留的显示类注册表键不会被误认成本机在位卡，被剔除的设备 ID 会以 ghost 警告逐条列出。Linux Turing 同样需要运行 GSP-RM；专有驱动 545+ 默认使用该模式，但可能被 `NVreg_EnableGpuFirmware=0` 关闭，仍以运行态检查为准，不运行 Windows 注册表脚本。30 / 40 系无需这项 Windows 注册表前置。
+maker 会检查注册表开关和 `nvidia-smi -q` 中的 GSP 固件运行态：不满足时给出醒目警告但不阻塞制盘——**目标机**的 GSP 模式才是关键，制盘机状态不构成门槛。制盘机侧的卡检测先读驱动的绑定设备列表（`Services\nvlddmkm\Enum`），维修平台换卡残留的显示类注册表键不会被误认成本机在位卡，被剔除的设备 ID 会以 ghost 警告逐条列出。Linux Turing 同样建议运行 GSP-RM；专有驱动 545+ 默认使用该模式，但可能被 `NVreg_EnableGpuFirmware=0` 关闭——**small-WPR 下 CPU-RM 也不再是硬前置**（Cyridd 40HX 的 Linux 610/615/620 三版实测；本项目系统内 legacy 验证在 TU106 Windows 台架），仍以运行态检查为准，不运行 Windows 注册表脚本。30 / 40 系无需这项 Windows 注册表前置。
 
 Turing 的 `gsp_boot_tu10x.bin` 是 proven GspRmBoot 归档的前 `0x6000` 字节（24576 B）。maker 对输入归档与输出切片分别校验，不可用另一种引导镜像代替。
 
@@ -637,15 +641,61 @@ openssl x509 -in NVUEFI.crt -outform DER -out NVUEFI.cer
 
 `extendedKeyUsage=codeSigning` 不能省：Windows `signtool` 会校验它（`sbsign` 不校验）。私钥只留本机。路线 B 把文件名换成 `MOK.key` / `MOK.crt` / `MOK.der`，命令相同。
 
-**这一段是本节唯一被本项目实测过的命令**（OpenSSL 4.0.3，产出 `Key Usage: Digital Signature` + `Extended Key Usage: Code Signing` + DER 导出）。后面所有涉及 `sbsign`、`objcopy`、`sbverify`、`efi-updatevar`、`sbctl` 的步骤，以及任何固件操作，**都没有被执行过**，是按工具语义写的。
+**第 0 步的 `openssl` 命令与脚本的宿主侧补节/签名/制盘链路已由本项目执行**（见下节实测记录）；但固件 `db` / MOK 登记、shim 首次引导与真机解锁仍未被本项目复跑。手工 `sbsign`/`objcopy`/`sbverify` 命令与脚本使用的是同一组工具，下面保留它们作为对照。
 
-### 第 0 步的自动化：制证脚本（2026-12-01）
+### 第 0 步与路线 A/B 的自动化：`make-secureboot-cert`（2026-12-09）
 
-`tools/make-secureboot-cert.ps1` / `.sh` 把第 0 步打包成一条命令：生成**单机**代码签名证书（RSA3072、10 年、`CN=NVUU-SB-<主机名>-<日期>`）、导出 BIOS db 追加用的 DER `.cer`、可选同步签名 `BOOTX64.EFI`（PowerShell 走 `signtool`，bash 走 `sbsign`；两者输出在 README/脚本内打印追加步骤全文）。Windows 机器**不再需要 WSL**：PowerShell 5.1 即可（`New-SelfSignedCertificate` + `signtool`，本地已实测签名链路）。两个脚本均实测跑通（bash 版在 Git-Bash 需 `MSYS_NO_PATHCONV=1` 防 `-subj` 路径改写 + `cygpath` 归一化输出路径给 Windows 原生 openssl——已内置）。信任模型是**每机一张**：`.cer` 只信任本机这张证书签过的东西，`.pfx/.key` 不跨机复用、签完即可删；每次换 loader 二进制都要重签（签名逐字节覆盖；`*.bin` 资产不参与 PE 校验无需签）。sbat 注记：rc6+ 构建带 `.sbat` 节，自签 CA 进 db 不受 sbat 影响，除非 OEM 的 dbx/sbat 规则点名它。脚本打印的 db 追加步骤与下文路线 A 一致；**路线 A 本身仍未被本项目复现**（见下节）。
+`tools/make-secureboot-cert.ps1` / `.sh` 用同一个入口覆盖制证、路线 A 签名和路线 B 的补节/签名/制盘，用 `-Route` / `--route` 选分支：
+
+| 分支 | 产物 |
+| --- | --- |
+| `A`（默认，保持旧行为） | 单机证书（RSA3072、10 年、`CN=NVUU-SB-<主机名>-<日期>`）、db 追加用 DER `.cer`、签名后的 loader 副本 |
+| `B` | MOK 证书（`<out>/route-b/MOK.*`）、`.sbat` 补节 + 签名后的 `grubx64.efi`、shim/mmx64 自动探测、`<out>/route-b/EFI/BOOT/{BOOTX64.EFI,grubx64.efi,mmx64.efi,MOK.der}` |
+| `AB` | 同一张证书同时产出 A（`<out>` 根）与 B（`<out>/route-b/`）；B 的 `MOK.pfx/.der` 是同一证书的副本 |
+
+示例：
+
+```bash
+# Linux / WSL：A / B / AB
+bash tools/make-secureboot-cert.sh --route A --out out BOOTX64.EFI
+bash tools/make-secureboot-cert.sh --route B --sign BOOTX64.EFI --out out \
+  --shim /usr/lib/shim/shimx64.efi.signed --mmx64 /usr/lib/shim/mmx64.efi \
+  --usb-root /media/stick
+bash tools/make-secureboot-cert.sh --route AB --sign BOOTX64.EFI --out out --no-shim
+
+# 哈希登记变体：不生成密钥、不签名，MokManager 选 "Enroll hash from disk"
+bash tools/make-secureboot-cert.sh --route B --hash-enroll --sign BOOTX64.EFI --out out
+
+# 原生补节（可选；不给 --pe-sbat 时仍用 objcopy）
+bash tools/make-secureboot-cert.sh --route B --hash-enroll --sign BOOTX64.EFI --out out \
+  --pe-sbat ./pe-sbat
+```
+
+```powershell
+# Windows：A 完全原生；B/AB 优先原生 pe-sbat.exe，找不到才回退 WSL objcopy；签名仍是原生 signtool
+.\make-secureboot-cert.ps1 -Route A -SignPath .\BOOTX64.EFI -OutDir .\out
+.\make-secureboot-cert.ps1 -Route B -SignPath .\BOOTX64.EFI -OutDir .\out -UsbRoot G:\
+.\make-secureboot-cert.ps1 -Route AB -SignPath .\BOOTX64.EFI -OutDir .\out `
+  -ShimPath .\shimx64.efi.signed -Mmx64Path .\mmx64.efi `
+  -PeSbatPath .\pe-sbat.exe
+```
+
+行为要点：
+
+- **`.sbat` 不再写死 VMA**：脚本解析 PE 的 `ImageBase + align_up(SizeOfImage, SectionAlignment)` 得到新节 VMA（v2.2.1 得 `0x1400a4000`），补节后硬校验节数、`.sbat`、`SizeOfImage`、节 `VirtualAddress` 与 `VirtualSize`；任一不符即失败并打印实际值。FAQ 下面列出的 `0x68000` / `0x72000` / `0x140093000` / `0x1400a4000` 是交叉核对值，不是脚本输入（前两者是 RVA，绝对 VMA 要加 ImageBase `0x140000000`）。
+- **签名顺序固定**：只对未签名输入补节，补完再签；已签名输入直接拒绝（先补节后签，或从原始未签名件重来）。A 分支的签名副本位置：bash 沿用 `sbsign` 默认，写在输入旁 `<input>.signed`；PowerShell 写在 `OutDir`（`<name>.signed.efi`），输入文件不被改写。
+- **shim/mmx64**：bash 版按 Debian/Ubuntu/Fedora/Arch 常见路径探测；PowerShell 版先看 `OutDir`/脚本目录，再在 WSL 里探测并复制。找不到时只产出 `grubx64.efi` 并警告，不伪造四件套。
+- **USB 制盘**：`--usb-root` / `-UsbRoot` 只写 `EFI/BOOT` 下那四个名字（哈希变体为三个，不含 `MOK.der`），覆盖前逐个备份为 `*.bak-<时间戳>`，卷根资产不动；检测到 `EFI/Microsoft/Boot/bootmgfw.efi` 视为系统 ESP，无 `--force` / `-Force` 拒绝。**私钥/PFX 永远不会被复制到 U 盘。**
+- **哈希登记变体**：`--hash-enroll` / `-HashEnroll` 跳过密钥与签名，`grubx64.efi` 保持未签名；MokManager 走 `Enroll hash from disk`（不是 `Get-FileHash` 的整文件哈希，且每次重建都要重登记）。
+- **Windows 的 WSL 边界**：Route A 完全原生；Route B/AB 优先用原生 `pe-sbat.exe` 补节（`-PeSbatPath` 显式指定，或放在脚本目录/`OutDir`/PATH 自动探测），找不到才回退 WSL `objcopy`；签名始终是原生 `signtool`。工具与算法见 [native-pe-sbat-tool](native-pe-sbat-tool.md)。
+
+实测记录（2026-12-09，宿主侧，**不涉及 GPU/固件写入**）：以 `release/BOOTX64.EFI.2.2.1` 为 fixture，bash 与 PowerShell 两条链路都得到 `.sbat` VMA `0x1400a4000`、节数 5→6、`SizeOfImage` `0xa4000→0xa5000`；bash 的 `sbsign` + `sbverify` 通过，PowerShell 的 `signtool` 签名后 signer 存在（自签 `NotTrusted/UnknownError` 属预期）且产物再经 `sbverify`（DER→PEM）交叉验证通过；A/B/AB 三档、哈希变体、已签名/非 PE/已有 `.sbat` 负控、USB 备份与哈希一致均已跑过。**原生 `pe-sbat` 0.1.0** 另跑：四版金标（v2.1.10/v2.1.11/rc6/v2.2.1）补节字段全过；`verify` 语义对拍现有 objcopy 产物通过；`--strict` 对本工具输出逐字节通过；`hash` 的 image hash 在 `sbsign`/`signtool` 签名前后不变（`9f122b4a…`）；PowerShell 原生补节 + 原生 signtool、bash `--pe-sbat` 与 objcopy 回退均跑通。**MOK/shim 登记、首次引导与真机解锁未由本项目复跑。**
+
+信任模型不变：**每机一张证书**，`.cer/.der` 只信任本机这张证书签过的东西，`.pfx/.key` 不跨机器复用；每次换 loader 都要重签（`*.bin` 资产不参与 PE 校验，无需签）。sbat 注记修正：**直到 v2.2.1 的发布件都没有 `.sbat`**，Route B 的补节由本脚本（原生 `pe-sbat` 或 objcopy 回退）完成；不要再按“rc6+ 自带 `.sbat`”理解。v2.2.1 发布页附带的仍是旧制证脚本（哈希见 release notes），本节的 A/B/AB 版在 main、尚未随 release 发布；历史 `SHA256SUMS.2.2.1` 不改。
 
 ### 路线 A：把证书签进主板 db（二手报告，本项目未复现）
 
-依据只有一份二手反馈（[#145](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/145) 引用的用户说法），没有日志、没有主板型号；下面每条命令本项目都未执行。是否值得走，先看上一节「最坏结果」一栏。
+依据只有一份二手反馈（[#145](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/145) 引用的用户说法），没有日志、没有主板型号；下面每条手工命令与固件操作本项目都未在真机上复现（脚本的宿主侧制证/签名链路已实测）。是否值得走，先看上一节「最坏结果」一栏。
 
 1. **签名**（先 `python3 check_efi.py BOOTX64.EFI` 确认 banner 是你要的构建）：
 
@@ -656,7 +706,7 @@ openssl x509 -in NVUEFI.crt -outform DER -out NVUEFI.cer
 
    Windows 侧等价：`New-SelfSignedCertificate -Type CodeSigningCert` 生成证书，`signtool sign /fd SHA256 /a /f NVUEFI.pfx /p <密码> BOOTX64.EFI`，再 `signtool verify /pa BOOTX64.EFI`。
 
-2. **交给 maker**（新版 `make-usbroot.ps1` 的 `-BootEfi` 会把签名版写到盘根与 `EFI/BOOT/`）：
+2. **交给 maker**（当前 `make-usbroot.ps1` 的 `-BootEfi` 会把签名版写到 `EFI/BOOT/BOOTX64.EFI`；盘根同名副本已由 #142 移除）：
 
    ```powershell
    .\make-usbroot.ps1 -Family ad102 -Out G:\ -BootEfi .\BOOTX64.signed.efi
@@ -677,9 +727,23 @@ openssl x509 -in NVUEFI.crt -outform DER -out NVUEFI.cer
 
 5. **验证**：`mokutil --sb-state` 应为 `SecureBoot enabled`；固件真正放行的证据是盘上出现新的 `loader.log` 且含 TX banner。
 
-### 路线 B：MOK + shim（四台机报告，三台为台式机全流程）
+### 路线 B：MOK + shim（五台机报告，四台为台式机全流程）
 
-固件只校验微软签名的 shim；你的密钥通过 MOK 在 shim 之后生效，主板密钥库不动。依据是四份现场报告：[#162](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/162)（2026-11 上旬，Secure Boot 开启、v2.1.10、RTX 30 笔记本、`ga102`，PK/KEK/db 未动）与 [#210](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/210)（2026-11-08，RTX 3080 20GB + ASUS ROG Z790，官方 v2.1.10 原包 + 自加 `.sbat` + 自签 MOK，全链绿并交棒，系统内 `Confirm-SecureBootUEFI=True`、`MokListRT` 含证书、PK/KEK/db 不变），以及 [#241 追补](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/241#issuecomment-6894516749)（2026-11-15，RTX 3090 桌面机，走下面的**哈希登记变体**并在活性 BitLocker 下三次受保护引导），以及 [D#287](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/287)（2026-11-22，MSI B450M-A PRO MAX + RTX 3070 `2484` 桌面机，官方 **v2.1.12-rc6** 加 `.sbat`（该版新节 VMA `0x140093000`）+ shim-signed 15.8 + **哈希登记变体**，Secure Boot 全程开启、EFI 全绿、同机 torch A/B FP16/BF16/TF32 1.76–1.77×）；#162 的脚本仓 [J0s3f/nv-unlock-secureboot-esp](https://github.com/J0s3f/nv-unlock-secureboot-esp) 可作参考实现，未 vendor 进本仓库。#210 相对 #162 的增量是**可复算的补节参数**（第 3 步）与"倒计时必须按键"这一步（第 7 步），两者都只来自 #210；#241 追补的增量是**哈希登记变体 + 活性 BitLocker/TPM 度量侧经验**（见第 7 步之后）。
+固件只校验微软签名的 shim；你的密钥通过 MOK 在 shim 之后生效，主板密钥库不动。依据是五份现场报告：[#162](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/162)（2026-11 上旬，Secure Boot 开启、v2.1.10、RTX 30 笔记本、`ga102`，PK/KEK/db 未动）与 [#210](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/210)（2026-11-08，RTX 3080 20GB + ASUS ROG Z790，官方 v2.1.10 原包 + 自加 `.sbat` + 自签 MOK，全链绿并交棒，系统内 `Confirm-SecureBootUEFI=True`、`MokListRT` 含证书、PK/KEK/db 不变），以及 [#241 追补](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/241#issuecomment-6894516749)（2026-11-15，RTX 3090 桌面机，走下面的**哈希登记变体**并在活性 BitLocker 下三次受保护引导），以及 [D#287](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/287)（2026-11-22，MSI B450M-A PRO MAX + RTX 3070 `2484` 桌面机，官方 **v2.1.12-rc6** 加 `.sbat`（该版新节 VMA `0x140093000`）+ shim-signed 15.8 + **哈希登记变体**，Secure Boot 全程开启、EFI 全绿、同机 torch A/B FP16/BF16/TF32 1.76–1.77×），以及 [#329](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/329#issuecomment-7499929438)（2026-12-07，GA107 `2584` + Dell OptiPlex 5060 / Q370，v2.2.1 源码 + 本地确认 UI 补丁重建，MOK **密钥**登记；Secure Boot 与 BitLocker 全程开启、PK/KEK/db/dbx byte-identical、验证轮无 suspend/recovery，FP16 +55.7%）；#162 的脚本仓 [J0s3f/nv-unlock-secureboot-esp](https://github.com/J0s3f/nv-unlock-secureboot-esp) 可作参考实现，未 vendor 进本仓库。#210 相对 #162 的增量是**可复算的补节参数**（第 3 步）与"倒计时必须按键"这一步（第 7 步），两者都只来自 #210；#241 追补的增量是**哈希登记变体 + 活性 BitLocker/TPM 度量侧经验**（见第 7 步之后）。
+
+目前已归档的路线 B 案例如下（#329 为最新一例，第五份现场报告）：
+
+| 案例 | 平台 / 版本 | 路线 B 变体 | 关键结果 |
+|---|---|---|---|
+| [#162](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/162) | RTX 30 笔记本，v2.1.10 | MOK 密钥登记 | SB 开、全链绿、PK/KEK/db 未动 |
+| [#210](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/210) | RTX 3080 20GB + ASUS ROG Z790，v2.1.10 | MOK 密钥 + 补 `.sbat` | 全链绿、系统内 `Confirm-SecureBootUEFI=True`、PK/KEK/db 不变 |
+| [#241 追补](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/241#issuecomment-6894516749) | RTX 3090 桌面 | 哈希登记（不留私钥） | 活性 BitLocker 下三次受保护引导 |
+| [D#287](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/287) | RTX 3070 `2484` + MSI B450M，v2.1.12-rc6 | 哈希登记 + 补 `.sbat` | SB 全程开、同机 FP16/BF16/TF32 1.76–1.77× |
+| [#329](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/329#issuecomment-7499929438) | RTX 3050 6GB `2584` + Dell OptiPlex 5060 / Q370，v2.2.1 | MOK 密钥登记（非哈希）+ 本地确认 UI 补丁重建 | SB + BitLocker 全程开、PK/KEK/db/dbx byte-identical、验证轮无 suspend/recovery；FP16 +55.7% |
+
+#329 签的是 v2.2.1 源码 + 本地确认 UI 补丁的重建，不是官方二进制——官方 `BOOTX64.EFI.2.2.1` 未签名，每个用户仍须用自己的 MOK 重签（或哈希登记，重建即需重登记）；复现包与证据见 [`docs/evidence/issue329-ga107-dmactl-lock/`](evidence/issue329-ga107-dmactl-lock/README.md)。
+
+**自动化入口**：第 1–6 步已并入上文 `make-secureboot-cert` 的 `--route B` / `-Route B`（含 `.sbat` 自动补节、签名、shim/mmx64 探测与四件套制盘；`--hash-enroll` 覆盖哈希变体）。下面的手工命令保留作对照，脚本会按 `ImageBase + align_up(SizeOfImage, SectionAlignment)` 动态算 VMA，**不要照抄某一版的数值**。
 
 1. 用第 0 步生成 `MOK.key` / `MOK.crt` / `MOK.der`。
 
@@ -700,14 +764,17 @@ openssl x509 -in NVUEFI.crt -outform DER -out NVUEFI.cer
    nvuefi,1,nv-uefi-unlocker,nv-uefi-unlocker,<构建版本>,https://github.com/physicsdolphin/nv-uefi-unlocker
    ```
 
-   再算新节的 VMA：用 `objdump -h BOOTX64.EFI` 看**最后一节**的 `VMA` 与 `Size`，取 `VMA + Size` 向上对齐到 PE 头里的 `SectionAlignment`（常见 `0x1000`）。v2.1.10 的算法：`.reloc` 的 `VMA 0x67000` + `Size 0x4fc` → 对齐后 **`0x68000`**（正好等于原 `SizeOfImage`）。
+   再算新节的 VMA：**脚本的做法**是读 PE 头的 `ImageBase + align_up(SizeOfImage, SectionAlignment)`（v2.2.1 得 `0x1400a4000`）；**手工核对**可用 `objdump -h BOOTX64.EFI` 看**最后一节**的 `VMA` 与 `Size`，取 `VMA + Size` 向上对齐到 PE 头里的 `SectionAlignment`（常见 `0x1000`）。v2.1.10 的算法：`.reloc` 的 `VMA 0x67000` + `Size 0x4fc` → 对齐后 RVA **`0x68000`**（正好等于原 `SizeOfImage`；绝对 VMA `0x140068000`）。
 
    ```bash
-   objcopy --add-section .sbat=sbat.csv --change-section-vma .sbat=0x68000 BOOTX64.EFI BOOTX64.grub.efi
+   # 推荐：pe-sbat 自己算 VMA（v2.1.10 会得到 0x140068000）
+   pe-sbat add-sbat --input BOOTX64.EFI --output BOOTX64.grub.efi --sbat sbat.csv
+   # 手工对照（v2.1.10 的绝对 VMA；其他版本换成自己的值）：
+   # objcopy --add-section .sbat=sbat.csv --change-section-vma .sbat=0x140068000 BOOTX64.EFI BOOTX64.grub.efi
    objdump -h BOOTX64.grub.efi | grep -i sbat       # 必须列出 .sbat，SizeOfImage 应变大
    ```
 
-   顺序不能反：加节要针对**未签名**的 `BOOTX64.EFI`；若手上已经是签过名的文件，加完节必须重签。#210 在 v2.1.10 上实做的结果与此算法一致（`.sbat` 177 字节、节数 5→6、`SizeOfImage` `0x68000→0x69000`），可作为自查对照：三个数任一不符，说明动手的文件不是那版发布件。**v2.1.11 的对照值：新节 VMA `0x72000`**（[#281](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/281) 报告者按同一算法实测；该版 `SizeOfImage=0x72000`，加节后应增大）。**v2.1.12-rc6 的对照值：新节 VMA `0x140093000`**（本项目对该发布件实测：`ImageBase=0x140000000`、末节 `.reloc` 结束 `0x92800` 对齐 `0x93000`；[D#287](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/287) 报告者按此值实做成功——objdump 显示的是含 ImageBase 的绝对 VMA，`--change-section-vma` 用同一个值）。
+   顺序不能反：加节要针对**未签名**的 `BOOTX64.EFI`；若手上已经是签过名的文件，加完节必须重签。#210 在 v2.1.10 上实做的结果与此算法一致（`.sbat` 177 字节、节数 5→6、`SizeOfImage` `0x68000→0x69000`），可作为自查对照：三个数任一不符，说明动手的文件不是那版发布件。**v2.1.11 的对照值：新节 RVA `0x72000`、绝对 VMA `0x140072000`**（[#281](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/281) 报告者按同一算法实测；该版 `SizeOfImage=0x72000`，加节后应增大；本项目对 `release/BOOTX64.EFI.2.1.11-ref` 实测 ImageBase `0x140000000`）。**v2.1.12-rc6 的对照值：新节 VMA `0x140093000`**（本项目对该发布件实测：`ImageBase=0x140000000`、末节 `.reloc` 结束 `0x92800` 对齐 `0x93000`；[D#287](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/287) 报告者按此值实做成功——objdump 显示的是含 ImageBase 的绝对 VMA，`--change-section-vma` 用同一个值）。**v2.2.1 的对照值：新节 VMA `0x1400a4000`**（本项目对该发布件实测：`ImageBase=0x140000000`、`.reloc` 结束 `0x1400a386c`、SectionAlignment `0x1000`；加节后节数 5→6、`SizeOfImage` `0xa4000→0xa5000`）。
 
 4. **签名并验证**（产物名 `grubx64.efi`，shim 默认在自身目录找这个名字）：
 
@@ -724,7 +791,7 @@ openssl x509 -in NVUEFI.crt -outform DER -out NVUEFI.cer
 
 7. **首次引导**：shim 报 `Verification failed: (0x1A)` 属于预期（此时 MOK 还没登记），随后出现 `Press any key to perform MOK management` 的 **10 秒倒计时——必须在这个窗口里按键**。不按的话 shim 会静默继续往下走，loader 根本不会被执行，看起来就像"什么都没发生"（#210 实测）。进入 MokManager 后：Enroll key from disk → `MOK.der` → 设一次性密码 → 重启确认 Enroll。之后每次引导：shim（微软签）→ 用 MOK 验你的签名 → 启动 loader → 解锁 → 链回 `bootmgfw`，Secure Boot 全程开启。
 
-**哈希登记变体（不留任何私钥；[#241 追补](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/241#issuecomment-6894516749)实测，RTX 3090 桌面机）**：不生成密钥对，MokManager 直接登记 loader 镜像本身的哈希——菜单路径是 **`Enroll hash from disk`**（不是 `Enroll key from disk`，后者要 DER 证书；选错会报 `Unsupported Format`）；该记录的 TX 镜像走的是另一条等价路：Windows 侧工具预置 `MokNew`/`MokAuth` 请求，下次 shim 引导时 MokManager 的 `Enroll MOK` 里出现待确认哈希。四个实测教训（全部来自该记录）：① MOK 登记的是 **PE/Authenticode 镜像哈希**，`Get-FileHash` 算的是整文件哈希，两者不同（PE 校验和等字段不参与镜像哈希）——**别拿文件哈希当 MOK 哈希登记**；且 EFI 里嵌了构建时间，同源码重建哈希也变，**旧登记不会授权新字节**，每次重建都要重新登记。② 首次引导未登记镜像时同样报 `0x1A`，同样要在倒计时窗口按键。③ 该机同时把**活性 BitLocker 全程保护**（XTS-AES-128、PCR 0/2/4/11 profile）走通：三次受保护引导、两次零 recovery、提升权限复查 SB/保护/PK-KEK-db-dbx 全部原样；首次设置期曾有一次明确授权的保护挂起（RebootCount=3，事后恢复并另测受保护确认航）——挂起不属常规操作，别自动延续。④ **TPM 度量侧**：同机 TCG2 日志显示 Chain-only 与 TX-skip 的差异落 PCR 4、真实 TX 与 skip（同一文件）的差异落 PCR 2/7——**不同模式=不同的度量引导序列**，skip 也可能触发 BitLocker recovery（**recovery ≠ TX 失败**），要固定一种模式用；换 shim/MokManager 版本也会改变度量，需重新接纳两条引导路径。该记录还有一份配套的机器绑定硬化构建（GPU/ROM/资产/ESP 四重钉死 + marker 从签名镜像合成不从 U 盘读），见 [community-reports](community-reports.md) 的 #241 行。**第二份哈希登记实做（[D#287](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/287)，2026-11-22，MSI B450M-A PRO MAX + RTX 3070 `2484` 桌面机）**：官方 v2.1.12-rc6 加 `.sbat`（VMA `0x140093000`）后走 shim-signed 1.58+15.8（shim 15.8）+ `Enroll hash from disk`，Secure Boot 全程开启、EFI 全绿、桌面解锁保留（同机 torch A/B FP16 1.77×/BF16 1.76×/TF32 1.76×、FP32 平）。代价观测：**该解锁引导下 Windows Hello PIN 不可用（疑 PCR7 随 shim 链变化），密码登录正常**——这不是 TX 失败，重设 PIN 前先确认自己走的是哪条引导路径。
+**哈希登记变体（不留任何私钥；[#241 追补](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/241#issuecomment-6894516749)实测，RTX 3090 桌面机）**：不生成密钥对，MokManager 直接登记 loader 镜像本身的哈希——菜单路径是 **`Enroll hash from disk`**（不是 `Enroll key from disk`，后者要 DER 证书；选错会报 `Unsupported Format`）；该记录的 TX 镜像走的是另一条等价路：Windows 侧工具预置 `MokNew`/`MokAuth` 请求，下次 shim 引导时 MokManager 的 `Enroll MOK` 里出现待确认哈希。四个实测教训（全部来自该记录）：① MOK 登记的是 **PE/Authenticode 镜像哈希**，`Get-FileHash` 算的是整文件哈希，两者不同（PE 校验和等字段不参与镜像哈希）——**别拿文件哈希当 MOK 哈希登记**；`pe-sbat hash <efi>` 的 `image-sha256` 就是按 shim `generate_hash` 口径算出的这个值；且 EFI 里嵌了构建时间，同源码重建哈希也变，**旧登记不会授权新字节**，每次重建都要重新登记。② 首次引导未登记镜像时同样报 `0x1A`，同样要在倒计时窗口按键。③ 该机同时把**活性 BitLocker 全程保护**（XTS-AES-128、PCR 0/2/4/11 profile）走通：三次受保护引导、两次零 recovery、提升权限复查 SB/保护/PK-KEK-db-dbx 全部原样；首次设置期曾有一次明确授权的保护挂起（RebootCount=3，事后恢复并另测受保护确认航）——挂起不属常规操作，别自动延续。④ **TPM 度量侧**：同机 TCG2 日志显示 Chain-only 与 TX-skip 的差异落 PCR 4、真实 TX 与 skip（同一文件）的差异落 PCR 2/7——**不同模式=不同的度量引导序列**，skip 也可能触发 BitLocker recovery（**recovery ≠ TX 失败**），要固定一种模式用；换 shim/MokManager 版本也会改变度量，需重新接纳两条引导路径。该记录还有一份配套的机器绑定硬化构建（GPU/ROM/资产/ESP 四重钉死 + marker 从签名镜像合成不从 U 盘读），见 [community-reports](community-reports.md) 的 #241 行。**第二份哈希登记实做（[D#287](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/287)，2026-11-22，MSI B450M-A PRO MAX + RTX 3070 `2484` 桌面机）**：官方 v2.1.12-rc6 加 `.sbat`（VMA `0x140093000`）后走 shim-signed 1.58+15.8（shim 15.8）+ `Enroll hash from disk`，Secure Boot 全程开启、EFI 全绿、桌面解锁保留（同机 torch A/B FP16 1.77×/BF16 1.76×/TF32 1.76×、FP32 平）。代价观测：**该解锁引导下 Windows Hello PIN 不可用（疑 PCR7 随 shim 链变化），密码登录正常**——这不是 TX 失败，重设 PIN 前先确认自己走的是哪条引导路径。
 
 内置 ESP 变体（**本项目不推荐；现有两份现场记录，都属于用户自担风险的偏离**）：把四个文件放进内置 ESP，免掉每次插 U 盘。变体 1（#162 报告者）：文件放 `\EFI\BOOT\`、排在 BootOrder 首位——loader 在 CHAIN-BOOT 里会跳过自己的 `Boot####` 与同一 ESP 上的 Windows 项，不循环。变体 2（[bailu974 的记录](https://github.com/bailu974/nv-uefi-unlocker-on-SecureBoot)，2026-11-09）：那块 Insyde 固件**拒绝新建 `BootXXXX`**（`SetFirmwareEnvironmentVariableEx` 回 `err=87`，但改写已有项放行），于是改写 `Boot0000`（Windows Boot Manager 项）指向 `\EFI\nvunlock\BOOTX64.EFI`，并把原始项备份到 `Boot2001` 兜底；资产摊在 ESP 根（loader 只从自己所在卷的根读资产，不看子目录，84 MB 需 ESP 有余量）。共同代价：README 的明确建议是「[不要复制到系统 ESP](../README.md)」，改 `Boot0000`/改 ESP 都可能让机器起不来——动手前先备份、确认能进 BIOS 恢复；两份记录的作者都自报了备份与回滚脚本。
 
@@ -771,10 +838,12 @@ ACE 系（腾讯）用的是内核驱动 + 服务端策略，它可能同时看�
 
 | 项目 | 证据 | 状态 |
 | --- | --- | --- |
-| 路线 B（MOK + shim） | #162 笔记本报告（解锁存活到 Windows）；**#210 台式机全流程**：SB 开启、v2.1.10 + `.sbat` + 自签 MOK，全链绿 + `Confirm-SecureBootUEFI=True` + `MokListRT` 含证书 + PK/KEK/db 不变；**#241 追补台式机全流程（哈希登记变体，无私钥）**：SB 开启 + 活性 BitLocker（PCR 0/2/4/11）、shim 15.8 钉 hash、三次受保护引导（两次零 recovery）、提升权限复查全绿、TCG2 度量分析（TX vs skip 差 PCR 2/7，Chain-only vs skip 差 PCR 4）；**D#287 台式机全流程（rc6 + 哈希登记）**：SB 全程开启、EFI 全绿、FP16/BF16/TF32 1.76–1.77×、FP32 平 | 四台机（三台台式机全流程）；第 3/4/7 步按 #210 实做参数写死，本项目未在自有硬件上复跑 |
-| 发布件缺 `.sbat` | 本项目核对 v2.1.10 / v2.1.12-rc6 产物节表；#210 真机确认缺节时 shim 只回 `0x1A`；D#287 在 rc6 上按 `0x140093000` 补节后通过 | 已验证（产物层 + 真机） |
-| 第 0 步的 `openssl` 命令 | 本项目执行（OpenSSL 4.0.3） | 已验证 |
-| 路线 A（db 自签） | 二手反馈，无日志、无主板型号 | 未复现、未执行 |
+| 路线 B（MOK + shim） | #162 笔记本报告（解锁存活到 Windows）；**#210 台式机全流程**：SB 开启、v2.1.10 + `.sbat` + 自签 MOK，全链绿 + `Confirm-SecureBootUEFI=True` + `MokListRT` 含证书 + PK/KEK/db 不变；**#241 追补台式机全流程（哈希登记变体，无私钥）**：SB 开启 + 活性 BitLocker（PCR 0/2/4/11）、shim 15.8 钉 hash、三次受保护引导（两次零 recovery）、提升权限复查全绿、TCG2 度量分析（TX vs skip 差 PCR 2/7，Chain-only vs skip 差 PCR 4）；**D#287 台式机全流程（rc6 + 哈希登记）**：SB 全程开启、EFI 全绿、FP16/BF16/TF32 1.76–1.77×、FP32 平；**#329 第五例（v2.2.1 + GA107 `2584`）**：SB + BitLocker 全程开、PK/KEK/db/dbx byte-identical、密钥登记 | 五台机（四台台式机全流程）；第 1–6 步已由脚本自动化（下一行），真机 MOK/shim 引导仍为社区记录，本项目未在自有硬件复跑 |
+| 发布件缺 `.sbat` | 本项目核对 v2.1.10 / v2.1.11 / v2.1.12-rc6 / v2.2.1 产物节表（均为 5 节、无 `.sbat`）；#210 真机确认缺节时 shim 只回 `0x1A`；D#287 在 rc6 上按 `0x140093000` 补节后通过；本项目对 v2.2.1 动态算得 `0x1400a4000` | 已验证（产物层 + 真机） |
+| 路线 B 自动化（补节/签名/制盘） | 2026-12-09 本项目对 `release/BOOTX64.EFI.2.2.1` 的宿主侧验证：bash 与 PowerShell 两条链均得 `.sbat` VMA `0x1400a4000`、节数 5→6、`SizeOfImage 0xa4000→0xa5000`；bash `sbsign`+`sbverify`（sbsigntools 0.9.5）通过；PowerShell `signtool` 后 signer 存在（自签 `NotTrusted/UnknownError` 属预期），其产物再经 `sbverify`（DER→PEM）交叉验证通过；A/B/AB、哈希变体、已签名/非 PE/已有 `.sbat` 负控、USB 备份与哈希一致均通过 | 宿主侧产物层已验证；MOK/shim 登记、shim 首次引导与真机解锁未复跑 |
+| 原生 `pe-sbat` 0.1.0 | `cargo test` 全绿（合成 PE32/PE32+、拒绝矩阵、原子性、确定性）；四版金标 v2.1.10/v2.1.11/rc6/v2.2.1 补节字段全过；`verify` 语义对拍 objcopy 产物通过；`--strict` 自产输出逐字节通过；`hash` 的 image hash 在 `sbsign`/`signtool` 签名前后不变（`9f122b4a…`）；PowerShell 原生补节 + signtool、bash `--pe-sbat` 与 objcopy 回退均跑通 | 宿主侧已实现并验证；Linux 发布件视构建机工具链；MOK/shim 真机未复跑 |
+| 第 0 步的 `openssl` 命令 | 本项目执行（历史记录 OpenSSL 4.0.3；本次脚本宿主侧在 WSL OpenSSL 3.6.5 下复跑） | 已验证（宿主侧） |
+| 路线 A（db 自签） | 二手反馈，无日志、无主板型号；脚本的制证/签名宿主侧已实测，**固件 db 追加未复现** | 固件侧未复现、未执行 |
 | Secure Boot 开启 + `ssdiag` | 旧 README 曾按 DSE 交叉签名读法写 expected to be refused；**两例在役数据：bailu974（2026-11-09）与 [D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)（2026-11-28，G733PZ，SB=1/HVCI on/blocklist on）均加载成功并读到真实 `0x823xxx`** | 两例 SB-ON 加载成功；机理未知，按实际加载结果判读 |
 | Secure Boot 开启 + `diag-unlock.py` | 无 | 未验证 |
 | 反作弊（Vanguard / ACE） | Vanguard 侧已有单个实测：MOK+shim 路线下 `vgk.sys`/`vgc` 干净加载、零 VAN 错误（[D#243](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/243)，2026-11-14）；ACE 系仍无实测 | 单点实测，N=1 |

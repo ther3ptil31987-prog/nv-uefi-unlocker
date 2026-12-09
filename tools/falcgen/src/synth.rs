@@ -119,14 +119,22 @@ impl Geometry {
     }
 
     /// TU11x (TU116/117) — the TU102 frame grammar with the TU116 booter's
-    /// park gadget. The scanner independently derives park = 0x7E9A
-    /// ([ParkSelf, LBra] on TU116_sec_plain.bin; TU102's 0x7EA4 reads as
-    /// [MmioWrite..] there, not a park). Validates against the pinned
-    /// V67_TU11X_PAYLOAD_SHA256 (c79208ac…).
+    /// STOCK-COMPLETION terminal. The golden terminates at 0x7E62 (the
+    /// completion block entry: `r10=3; r11=sp+0xf; lcall 0xd66`), whose
+    /// lcall descent lets the native D66/CCB/D27 PRI/service release run
+    /// (0x8e04/0x8e14/0x8e18/0x8e08) before the 0x7e9a park and 0x7ec6 exit.
+    /// This is the single-word fix (0xF9EC: 0x7E9A -> 0x7E62) over the
+    /// historical park terminal c79208ac: that port re-anchored TU102's
+    /// 0x7EA4 park to TU116's 0x7E9A lbra site, which lands AFTER D27 and so
+    /// skipped the whole service release - unlock-green but rejected by both
+    /// legacy and GSP drivers (#286/#246/#280). The scanner still derives the
+    /// park gadget gad_park = 0x7E9A ([ParkSelf, LBra] on TU116_sec_plain);
+    /// the completion path reaches it internally after the release. Golden
+    /// pin e33c2c23…; replay-green (recipes6_probe), FIELD-UNPROVEN on silicon.
     pub fn tu11x() -> Self {
         let mut g = Self::tu102();
-        g.tail.b6c = 0x7E9A; // park
-        g.gad_park = 0x7E9A;
+        g.tail.b6c = 0x7E62; // stock-completion entry (full D27 release)
+        g.gad_park = 0x7E9A; // scanner-derived park gadget (reached after D27)
         g
     }
 }
@@ -639,6 +647,7 @@ fn synth_six_tu10x(
     exit_pc: u32,
     exit_arg: Option<u32>,
     exit: SixExit,
+    r3_entry: bool,
 ) -> Vec<u8> {
     let writes = six_pad(writes);
     let mut p = vec![0u8; V67_SIZE];
@@ -652,9 +661,21 @@ fn synth_six_tu10x(
         p[o..o + 4].copy_from_slice(&v.to_le_bytes());
     };
     put(0x1100, 7);
-    // entry frame @FF40, $r2 dispatch contract
-    put(0xF944, writes[0].1); // r1 = V1
-    put(0xF948, writes[0].0); // r0 = A1
+    if r3_entry {
+        // Field-proven $r3 dispatch (the V67 fill-sled / FF38 contract):
+        // r3 @+0, V1 @+8, A1 @+0xC, pc @+0x14. The 2026-12-09 #286 round
+        // proved TU116's dispatch is this pop, not the FF40-$r2 variant:
+        // the latter enters with r3=fill -> canary fail (mbox0=0x47).
+        put(0xF938, 0x6140); // entry r3 = canary pointer
+        put(0xF940, writes[0].1); // entry r1 = V1
+        put(0xF944, writes[0].0); // entry r0 = A1
+    } else {
+        // FF40-$r2 dispatch (the falsified TU102 six-direct layout): the
+        // r3 slot at 0xF938 stays fill, so the write body's canary check
+        // fails on silicon (mbox0=0x47, no writes, no halt).
+        put(0xF944, writes[0].1); // r1 = V1
+        put(0xF948, writes[0].0); // r0 = A1
+    }
     put(0xF94C, 0x10B9); // pc -> write body
     // frames 1..5 @FF50+0x18k: the writer tail ($r3 0x4, stride 0x18)
     // self-delivers V/A from the popped r1/r0 slots
@@ -870,6 +891,27 @@ pub fn synth_four_tu102_r3_golden(writes: &[(u32, u32)]) -> Vec<u8> {
 /// reason=exit. FIELD-UNPROVEN - replay-green only, no TU11x silicon
 /// round yet.
 pub fn synth_four_tu11x(writes: &[(u32, u32)]) -> Vec<u8> {
+    synth_four_tu11x_terminal(writes, false)
+}
+
+/// TU116 N-stop four-write + the WRITE-ONLY 0xD27 PRI cleanup terminal (H2
+/// fix, 2026-12-06): identical write chain to `synth_four_tu11x`, but the
+/// last frame routes to 0xD27 (two 0xB9C write-type service submits:
+/// D100=0x8E18/D200=0 and D100=0x8E08/D200=0xC2 - the same release the TU102
+/// stackpivot grafts) BEFORE the 0x7E9A park exit. The park exit alone skips
+/// this release (the TU116 analogue of the TU102 stocktail defect, H2: the
+/// missing 0xD27 PRI cleanup is the sole driver-rejection root cause). 0xD27
+/// is write-only (zero read-type queries) so it cannot spin on a starved
+/// doorbell; the four-write headroom (terminal sp=0xFFB0 at N=4) hosts its
+/// canary [sp+0x1c]=0xFFCC and pc [sp+0x20]=0xFFD0 under the DMEM top, where
+/// the ss 2-write lane (sp=0xFFF0) overflowed. r4=0 at the terminal is
+/// trace-confirmed (the write body leaves it clear), so the second service
+/// id = r4+(r1<<6)+0x8E08 = 0x8E08 with r1=0. Replay-green target; FIELD-UNPROVEN.
+pub fn synth_four_tu11x_d27(writes: &[(u32, u32)]) -> Vec<u8> {
+    synth_four_tu11x_terminal(writes, true)
+}
+
+fn synth_four_tu11x_terminal(writes: &[(u32, u32)], d27: bool) -> Vec<u8> {
     assert!(
         !writes.is_empty() && writes.len() <= FOUR_MAX_WRITES,
         "the four-write grammar takes 1..={} writes (got {})",
@@ -890,8 +932,16 @@ pub fn synth_four_tu11x(writes: &[(u32, u32)]) -> Vec<u8> {
         p[o..o + 4].copy_from_slice(&v.to_le_bytes());
     };
     put(0x1100, 7);
-    put(0xF944, writes[0].1); // entry r1 = V1 ($r2 dispatch contract)
-    put(0xF948, writes[0].0); // entry r0 = A1
+    // Entry frame @DMEM 0xFF38, the field-proven $r3 dispatch pop (the same
+    // contract the V67 fill-sled ss golden uses): r3 @+0, V1 @+8, A1 @+0xC,
+    // pc @+0x14. The 2026-12-09 #286 field round falsified the old FF40-$r2
+    // layout (V1@0xF944 / A1@0xF948, no 0x6140 at the r3 slot): silicon
+    // enters the write body with r3 = fill, the first canary check fails,
+    // mbox0=0x47, PLM stays 0xffffff8f, no halt. The sim hid this because
+    // detect_lane hardcoded r3=0x6140 for the FF40 lane.
+    put(0xF938, 0x6140); // entry r3 = canary pointer
+    put(0xF940, writes[0].1); // entry r1 = V1
+    put(0xF944, writes[0].0); // entry r0 = A1
     put(0xF94C, 0x10B9); // entry pc -> write body
     let n = writes.len();
     // Carrier frames: write k+1 rides frame k at DMEM 0xFF50+0x18k.
@@ -902,14 +952,33 @@ pub fn synth_four_tu11x(writes: &[(u32, u32)]) -> Vec<u8> {
         put(base + 0xC, writes[k].0); // r0 = A_{k+1}
         put(base + 0x14, 0x10B9); // pc -> the next write body
     }
-    // Terminal frame: r0 = 1 is the shuffle argument; the shuffle frame
-    // at +0x18 carries its pc at +0x10 and the cleanup argument at +0x18.
     let s = 0xF950 + 0x18 * (n as u32 - 1);
-    put(s, 0x6140);
-    put(s + 0xC, 1); // r0 = 1 (the shuffle argument)
-    put(s + 0x14, 0x1F89); // pc -> the shuffle (r10 <- r0)
-    put(s + 0x18 + 0x10, 0x7E9A); // shuffle $r2 pc -> the TU116 exit
-    put(s + 0x18 + 0x18, 3); // cleanup argument
+    if d27 {
+        // Last frame -> 0xD27 write-only cleanup. r3/r2/r1 are the service
+        // operands; r4=0 is inherited from the write body (trace-confirmed).
+        put(s, 0x8E18); // r3 = first service id
+        put(s + 4, 0xC2); // r2 = second service value
+        put(s + 8, 0); // r1 = 0 (the <<6 term of the second id)
+        put(s + 0xC, 0); // r0 (0xD27 overwrites it; dead)
+        put(s + 0x14, 0xD27); // pc -> the write-only PRI cleanup
+        // 0xD27 entry sp = DMEM s+0x618. Mirror the TU102 stackpivot terminal
+        // (0xD27 -> 0xCBD token -> 0x1CDD publisher -> clean exit), skipping
+        // the park exit's 0x1BDC + r0-dependent branch (fragile under the
+        // 0xD27 sp shift; its r0==0 path enters the 0x7c25 CPUCTL-poll halt
+        // the interp does not model). 0x1CDD's return slot = its entry sp.
+        put(s + 0x2C, 0); // 0xD27 epilogue r0 pop -> 0xCBD r10 = mbox0 value 0
+        put(s + 0x38, 0xCBD); // 0xD27 epilogue pc -> token (DMEM s+0x638)
+        put(s + 0x50, 0x1CDD); // 0xCBD pop4 pc -> publisher (DMEM s+0x650)
+        put(s + 0x54, 0x7EC6); // 0x1CDD return pc -> exit (DMEM s+0x654)
+    } else {
+        // Terminal frame: r0 = 1 is the shuffle argument; the shuffle frame
+        // at +0x18 carries its pc at +0x10 and the cleanup argument at +0x18.
+        put(s, 0x6140);
+        put(s + 0xC, 1); // r0 = 1 (the shuffle argument)
+        put(s + 0x14, 0x1F89); // pc -> the shuffle (r10 <- r0)
+        put(s + 0x18 + 0x10, 0x7E9A); // shuffle $r2 pc -> the TU116 exit
+        put(s + 0x18 + 0x18, 3); // cleanup argument
+    }
     p
 }
 
@@ -1126,7 +1195,7 @@ fn synth_six_tu102_r3_exit(writes: &[(u32, u32)], exit: SixExit) -> Vec<u8> {
 /// FIELD-UNPROVEN: interp-seeded walk only (tests/recipes6_probe.rs),
 /// bench pending.
 pub fn synth_six_tu102_direct(writes: &[(u32, u32)]) -> Vec<u8> {
-    synth_six_tu10x(writes, 0x7EA4, None, SixExit::PlainRetHop)
+    synth_six_tu10x(writes, 0x7EA4, None, SixExit::PlainRetHop, false)
 }
 
 /// TU11x (TU116) six-write chain: the TU102 v3 dispatch contract with the
@@ -1144,7 +1213,14 @@ pub fn synth_six_tu102_direct(writes: &[(u32, u32)]) -> Vec<u8> {
 /// service header seeded (tests/recipes6_probe.rs). FIELD-UNPROVEN: no
 /// TU11x silicon round yet.
 pub fn synth_six_tu11x(writes: &[(u32, u32)]) -> Vec<u8> {
-    synth_six_tu10x(writes, 0x7E62, None, SixExit::StockCompletion)
+    // 2026-12-09 (#286): the TU116 dispatch pop is the $r3 form, not the
+    // v3 FF40-$r2 form. The four/two-d27 probe falsified FF40 on silicon
+    // (r3=fill -> canary fail, mbox0=0x47, no write); this gate shares the
+    // contract and is re-anchored with it. Its stock-completion terminal
+    // remains FIELD-DEAD (read-type doorbells starve pre-driver), so the
+    // six gate stays a research payload; the write-only d27 terminal is
+    // the field-directed one.
+    synth_six_tu10x(writes, 0x7E62, None, SixExit::StockCompletion, true)
 }
 
 /// GA102 six-write chain (fill 0x19c, entry = the $r3 epilogue 0x1156
@@ -1774,7 +1850,7 @@ pub fn budget_table() -> String {
 
 /// Gate preset "ss": the stock per-family unlock write chains. Each list
 /// reproduces its pinned payload table byte-for-byte (tests/goldens.rs):
-/// tu102 → b0ec9029…, tu11x → c79208ac…, ga102 → 2a0aa1f8…, ad102 → 44c36b2d….
+/// tu102 → b0ec9029…, tu11x → e33c2c23…, ga102 → 2a0aa1f8…, ad102 → 44c36b2d….
 /// Turing: open the FEAT PLM (0x409650) then clear WPR2_HI (0x1fa828).
 /// GA10x: open FEAT_OVR_PLM (0x823804); SS0/SS1 are host-side writes after.
 /// Ada: the WPR_CFG → FBPA → WPR → FEAT four-write chain.
