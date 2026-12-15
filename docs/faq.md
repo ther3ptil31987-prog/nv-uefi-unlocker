@@ -723,9 +723,9 @@ bash tools/make-secureboot-cert.sh --route B --hash-enroll --sign BOOTX64.EFI --
 
 信任模型不变：**每机一张证书**，`.cer/.der` 只信任本机这张证书签过的东西，`.pfx/.key` 不跨机器复用；每次换 loader 都要重签（`*.bin` 资产不参与 PE 校验，无需签）。sbat 注记修正：**直到 v2.2.1 的发布件都没有 `.sbat`**，Route B 的补节由本脚本（原生 `pe-sbat` 或 objcopy 回退）完成；不要再按“rc6+ 自带 `.sbat`”理解。v2.2.1 发布页附带的仍是旧制证脚本（哈希见 release notes），本节的 A/B/AB 版在 main、尚未随 release 发布；历史 `SHA256SUMS.2.2.1` 不改。
 
-### 路线 A：把证书签进主板 db（二手报告，本项目未复现）
+### 路线 A：把证书签进主板 db（社区已有 D#337 EFI+系统双证现场点；本项目硬件未复现）
 
-依据只有一份二手反馈（[#145](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/145) 引用的用户说法），没有日志、没有主板型号；下面每条手工命令与固件操作本项目都未在真机上复现（脚本的宿主侧制证/签名链路已实测）。是否值得走，先看上一节「最坏结果」一栏。
+早期依据只有一份二手反馈（[#145](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/145)），没有日志、没有主板型号；**2026-12-13/14 [D#337](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/337) 补上了一个完整社区现场点，并成为 Route A 首个 EFI+系统双证**：ASUS ProArt RTX 4070 Ti SUPER + ASUS TUF B550M-PLUS（BIOS 3621），官方 v2.2.1，老 U 盘 FAT32 进入；`CN=NVUU-SB` RSA 3072 自签，`Set-AuthenticodeSignature` 签 `H:\EFI\BOOT\BOOTX64.EFI`，`NVUU-SB.cer` 在 BIOS `DB Management > Append` 追加进 db；同 boot `loader.log`（663 行，EFI 全链绿）+ `ssdiag` 读回 `Secure Boot=ON` + `VERDICT [ada]: UNLOCKED` 且逐值互证，GPU-Z 读回 ReBAR ON / BAR1 16384 MiB。下面每条手工命令与固件操作本项目仍未在自有真机上复现（脚本的宿主侧制证/签名链路已实测）。是否值得走，先看上一节「最坏结果」一栏。
 
 1. **签名**（先 `python3 check_efi.py BOOTX64.EFI` 确认 banner 是你要的构建）：
 
@@ -860,7 +860,7 @@ ACE 系（腾讯）用的是内核驱动 + 服务端策略，它可能同时看�
 | 生效时窗 | 用户手动从 U 盘进 → 跑事务 | `ReadyToBoot` 回调，与 U 盘同窗口（`bootmgfw` 之前），每次引导自动重放 |
 | TPM / BitLocker | `db` 改动影响 PCR[7]（若 profile 含 [7]）；自签链改变被加载镜像的度量 | 改固件 → **PCR[1] 变**；BitLocker profile 含 [1] 时无法解封，会要求恢复密钥；刷前必须先挂起 |
 | 不刷写的验证捷径 | — | UEFI Shell 里 `load fs0:\NvUnlockDxe.efi`，可先验形态再决定是否刷写 |
-| 证据 | 路线 B 四台机（含三台台式机全流程，`.sbat` 参数与倒计时按键均已实做；#241 追补为哈希登记变体+活性 BitLocker，D#287 为 rc6 + 哈希登记第二例）；路线 A 二手 | 仅[可行性文档](dxe-driver-ffs-feasibility.md)，**未实机验证** |
+| 证据 | 路线 B 四台机（含三台台式机全流程，`.sbat` 参数与倒计时按键均已实做；#241 追补为哈希登记变体+活性 BitLocker，D#287 为 rc6 + 哈希登记第二例）；路线 A：D#337 社区现场点（v2.2.1，自签 cert 进 db，同 boot loader.log + ssdiag 双证） | 仅[可行性文档](dxe-driver-ffs-feasibility.md)，**未实机验证** |
 
 一句话：**两条路都改变了某个度量**——自签动的是引导链（PCR[4]/[7] 侧），FFS 动的是固件（PCR[1] 侧）。对「只查 SB 状态位」的客户端，两条都可能有效；对「要求出厂引导链或出厂固件度量」的客户端，两条都不保证。反作弊的判定规则是厂商侧策略，会随时调整，本文不做任何「能过/不能过」的承诺。
 
@@ -873,8 +873,8 @@ ACE 系（腾讯）用的是内核驱动 + 服务端策略，它可能同时看�
 | 路线 B 自动化（补节/签名/制盘） | 2026-12-09 本项目对 `release/BOOTX64.EFI.2.2.1` 的宿主侧验证：bash 与 PowerShell 两条链均得 `.sbat` VMA `0x1400a4000`、节数 5→6、`SizeOfImage 0xa4000→0xa5000`；bash `sbsign`+`sbverify`（sbsigntools 0.9.5）通过；PowerShell `signtool` 后 signer 存在（自签 `NotTrusted/UnknownError` 属预期），其产物再经 `sbverify`（DER→PEM）交叉验证通过；A/B/AB、哈希变体、已签名/非 PE/已有 `.sbat` 负控、USB 备份与哈希一致均通过 | 宿主侧产物层已验证；MOK/shim 登记、shim 首次引导与真机解锁未复跑 |
 | 原生 `pe-sbat` 0.1.0 | `cargo test` 全绿（合成 PE32/PE32+、拒绝矩阵、原子性、确定性）；四版金标 v2.1.10/v2.1.11/rc6/v2.2.1 补节字段全过；`verify` 语义对拍 objcopy 产物通过；`--strict` 自产输出逐字节通过；`hash` 的 image hash 在 `sbsign`/`signtool` 签名前后不变（`9f122b4a…`）；PowerShell 原生补节 + signtool、bash `--pe-sbat` 与 objcopy 回退均跑通 | 宿主侧已实现并验证；Linux 发布件视构建机工具链；MOK/shim 真机未复跑 |
 | 第 0 步的 `openssl` 命令 | 本项目执行（历史记录 OpenSSL 4.0.3；本次脚本宿主侧在 WSL OpenSSL 3.6.5 下复跑） | 已验证（宿主侧） |
-| 路线 A（db 自签） | 二手反馈，无日志、无主板型号；脚本的制证/签名宿主侧已实测，**固件 db 追加未复现** | 固件侧未复现、未执行 |
-| Secure Boot 开启 + `ssdiag` | 旧 README 曾按 DSE 交叉签名读法写 expected to be refused；**两例在役数据：bailu974（2026-11-09）与 [D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)（2026-11-28，G733PZ，SB=1/HVCI on/blocklist on）均加载成功并读到真实 `0x823xxx`** | 两例 SB-ON 加载成功；机理未知，按实际加载结果判读 |
+| 路线 A（db 自签） | **D#337（2026-12-13/14）首个 EFI+系统双证现场点**：ASUS ProArt RTX 4070 Ti SUPER + ASUS TUF B550M-PLUS（BIOS 3621），官方 v2.2.1；`CN=NVUU-SB` RSA 3072 自签，`Set-AuthenticodeSignature` 签 `H:\EFI\BOOT\BOOTX64.EFI`，`NVUU-SB.cer` 在 BIOS `DB Management > Append` 追加进 db；同 boot `loader.log`（663 行，EFI 全链绿）+ `ssdiag` 读回 `Secure Boot=ON` 且 `VERDICT [ada]: UNLOCKED`，两处 PLM/SS/READOUT/canary 逐值一致；GPU-Z 读回 ReBAR ON、BAR1 16384 MiB；进入方式=老 U 盘 FAT32。 | 固件 db 追加已有双证现场点（D#337）；本项目硬件未复现 |
+| Secure Boot 开启 + `ssdiag` | 旧 README 曾按 DSE 交叉签名读法写 expected to be refused；**三例在役数据：bailu974（2026-11-09）、[D#307](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/307)（2026-11-28，G733PZ，SB=1/HVCI on/blocklist on）、[D#337](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/337)（2026-12-13，ASUS ProArt `2705`，SB ON/HVCI OFF/blocklist OFF，pmxdrv）均加载成功并读到真实 `0x823xxx`；D#337 读到 `VERDICT [ada]: UNLOCKED`** | 三例 SB-ON 加载成功；机理未知，按实际加载结果判读 |
 | Secure Boot 开启 + `diag-unlock.py` | 无 | 未验证 |
 | 反作弊（Vanguard / ACE） | Vanguard 侧已有单个实测：MOK+shim 路线下 `vgk.sys`/`vgc` 干净加载、零 VAN 错误（[D#243](https://github.com/physicsdolphin/nv-uefi-unlocker/discussions/243)，2026-11-14）；ACE 系仍无实测 | 单点实测，N=1 |
 | 固件内置 FFS 路线 | `docs/dxe-driver-ffs-feasibility.md`（设计、风险、PCR[1]/BitLocker 影响） | 未实机验证 |
@@ -1147,6 +1147,8 @@ TX-ASSET-CACHE: cleared 9 entries, 84388324 bytes handed back to the firmware al
 Turing 若返回 `0x91`，或 EFI 成功但 GSP 交棒蓝屏，查 [兼容性矩阵](compatibility.md#device-16)，不要把所有黑屏都归为 GOP。平台证据见 [AMI 报告](ad106-asus-z790-windows-unlock.md)和 [X470 记录](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/70)。
 
 **事务失败时屏幕可能保持黑屏，但机器是活的。** `native-GOP` 重建只在成功路径执行；失败路径只做回滚（恢复原厂签名→FLR→链回引导），断开过的 console 不会重建。实测（[#191](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/191)）：失败的 HIGH staging 轮之后系统照常启动、SSH 可用、驱动与桌面正常，只有内屏是黑的。单显笔记本站到这种画面按"黑屏但活着"处理——等它进系统用 SSH 或外接屏确认，或直接断电重来；不要因为黑屏就中途拔盘断电。
+
+**确认后 logo 花屏 / 平铺 logo / 分辨率漂移——固件自绘 artifact，无害（[#340](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/340) 首录）**：armed 确认后、bootmgfw/固件 logo 阶段出现花屏或平铺 logo（如 4 个 640×360 小 logo 并排转圈），随后 Windows 正常进桌面。机制：DETACH 静音控制台 → 事务 → native-GOP 重建把本卡原厂 GOP 驱动重新 `StartImage` 并设成原生分辨率 → 交棒；部分固件（X99/C610 世代等）在这个"重建后的新显示状态"下画自己的 logo 时按错误的几何/模式 blit——logo 平铺、花屏，或分辨率与重建前不同。判定权在日志：`POST-GOP`/`HANDOFF-OUT` 全绿就是功能无损（#340 的 562 行日志即如此：native-GOP 3840×2160 verified、POST-GOP `FEAT_PLM=0xffffffff`/SS 全对/canary intact、HANDOFF ga/ada 三布尔真），花屏只是固件的自定义绘制，Windows 驱动接管后自愈。已知实例：#340（X99 + GA103M `2420` 魔改卡，armed 每次必现、跳过不现）、维护者自有 Z170（重连后 4× 640×360 平铺 logo 进系统）、维护者另一台 X99（重连后分辨率变化）。v2.1.6 时代同机不现是因为当时还没有 native-GOP 重建（v2.1.10 起为默认）。介意的话：`\tx-no-reconnect.txt`（tx.ini `reconnect = off`）走暗交棒绕开重建；abort/readonly 路径不 DETACH，天然不花屏。该类属固件自定义显示行为，功能无关、研究价值有限——列入文档观察，不作为缺陷追修。证据档：[issue340-x99-ga103m-2420-bootlogo-garble](evidence/issue340-x99-ga103m-2420-bootlogo-garble/README.md)。
 
 **日志里的 `NATIVE-GOP: no gop child on target` 通常不是显示故障，而是"控制台本来就不在这张卡上"**（[#261](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/261) 首个形态记录）。看同一份日志的三处就能判：①`GOP-PROBE` 只有 1 个 GOP 句柄、路径是核显（`PciRoot(0)/Pci(0x2,0x0)`）且带 EDID；②目标卡行 `DETACH: ... is not on the target GPU (multi-GPU) - left untouched`；③目标卡 pre-claim VGA 子集 `0x0`。这说明固件层控制台归核显所有、`DETACH` 根本没拆过目标卡的显示路径，native-GOP 重建无事可做。rc4 及更早的日志仍会跑一遍重建——从影子 ROM 把本卡原厂 GOP 驱动 `LoadImage`/`StartImage`/binding `Supported`+`Start` 全部跑绿，但驱动在这个状态下不发布 GOP child（它认为本卡没有自己拥有的显示路径），三个探针如实报空并打印 `native-GOP recovery failed`；**main 起（尚未发版）**，`DETACH` 会记下"目标卡本引导没有任何 GOP child"，默认路径直接跳过重建并记 `TX: native-GOP rebuild skipped - the target had no GOP child at detach ...`，不再出现那条 `failed` 行（`\tx-gop-disconnect.txt` 强制断开全部 GOP 的模式仍照旧重建，保持其原有诊断语义）。此时控制台保持固件原样、bootmgfw 照常接管，`POST-GOP` 读回证明解锁不受影响——属于结构化降级里的**信息性**形态，与 #236 的 `console rebind failed NOT_FOUND`（child 已建、挂回 console 失败）和 #188 的 `no rom image`（影子 ROM 都没有）都不是同一型。要让重建真正发生，只能让固件在开机时就以 dGPU 为启动显示（BIOS 级独显直连 / 关核显），EFI 阶段改变不了显示归属。
 
