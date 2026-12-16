@@ -251,14 +251,6 @@ pub enum RebarSetting {
     Pair { select: u32, advertise: u32 },
 }
 
-/// `\tx.ini` `rebar_fit` mode: `log` only prints the platform plan,
-/// `enforce` lets the loader cap the advertise/select pair (Stage A).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RebarFit {
-    Log,
-    Enforce,
-}
-
 /// `\tx.ini` `acpi_patch` tier gate over the `\tx-acpi-patch.txt` arm
 /// (2026-12-15): `scan` = the read-only classification tier (the arm
 /// runs even without the marker file - a scan needs no content), `patch`
@@ -280,6 +272,24 @@ pub enum AcpiTier {
     All,
     D3,
     Gc6,
+}
+
+/// Descriptor-free (`all`/`d3`/`gc6`) patch strategy (`acpi_patch_method`):
+/// - `FullNop` (default): whole-method `Return(0)+NoOp` body replacement
+///   for every classified target (v2.2.3-acpi.6 behavior);
+/// - `ArmSeg`: L1 call-edge surgery - leave the rail-cut methods intact
+///   and replace only standalone zero-arg call statements in selected
+///   caller arms with NoOp. With no caller list (`arm_seg` unset or
+///   `acpi_patch_method = arm_seg`), the loader automatically derives the
+///   ambient callers from the AML call graph (methods reachable from
+///   `_EJ*` explicit-eject roots are preserved); developers can pin an
+///   explicit caller NameSeg list with `acpi_patch_method =
+///   arm_seg:_OSC,VDOF,...` or the separate `arm_seg = ...` key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AcpiPatchMethod {
+    #[default]
+    FullNop,
+    ArmSeg,
 }
 
 /// Everything the ini said, in typed form. `None`/`false`/empty means
@@ -310,7 +320,6 @@ pub struct Resolved {
     pub ebs_watch: bool,
     pub ebs_selftest: bool,
     pub host_probe: bool,
-    pub acpi_dump: bool,
     pub gop_no_reorder: bool,
     pub rebar_gop: bool,
     pub rebar_then_tx: bool,
@@ -331,14 +340,26 @@ pub struct Resolved {
     pub native_gop: Option<String>,
     pub rebar: Option<RebarSetting>,
     pub rebar_route: Option<RebarRoute>,
-    /// `Some` = the platform preflight may enforce the rung.
-    pub rebar_fit: Option<RebarFit>,
     /// `Some` = the ACPI-PATCH arm tier is pinned from ini (`scan`/
     /// `patch`); the loader folds this with the descriptor file's own
     /// `mode` line at the arm site (disagreement = arm refusal).
     pub acpi_patch: Option<AcpiTier>,
+    /// Descriptor-free patch strategy; default `FullNop`.
+    pub acpi_patch_method: AcpiPatchMethod,
+    /// Optional 4-char caller NameSeg list for `acpi_patch_method =
+    /// arm_seg`. Empty = automatic call-graph caller selection.
+    pub arm_seg: Vec<String>,
     /// Stage B experimental arm: allow in-window BAR/bridge placement.
     pub rebar_place: bool,
+    /// Stage B expansion tier (ini-only by design: the parent-bridge
+    /// window write is a bigger surface than the `\tx-rebar-place.txt`
+    /// move tier, so it stays off the marker-file fast path).
+    pub rebar_expand: bool,
+    /// Operator-asserted Stage B ceiling pool `<hexbase>/<hexlen>`
+    /// (ini-only; implies the place+expand arms). Only pin a window
+    /// proven in-system (`ssdiag --platform-window`) - asserting decode
+    /// the hardware does not have places BAR1 into a black hole.
+    pub rebar_place_at: Option<(u64, u64)>,
     /// Diagnostic: force-skip the tx-rebar divisibility/floor guard
     /// (`\tx-rebar-force.txt`). This includes the D#324 floor==0 shape;
     /// a hang means power-off, never a same-session retry.
@@ -374,14 +395,16 @@ fn markers_for(key: &str) -> &'static [&'static str] {
         "ebs_watch" => &["\\tx-ebs-watch.txt"],
         "ebs_selftest" => &["\\tx-ebs-selftest.txt"],
         "host_probe" => &["\\tx-host-probe.txt"],
-        "acpi_dump" => &["\\tx-acpi-dump.txt"],
         "gop_no_reorder" => &["\\tx-gop-no-reorder.txt"],
         "rebar" => &["\\tx-rebar.txt", "\\tx-rebar-read.txt", "\\tx-rebar-scan.txt"],
         "rebar_route" => &["\\tx-rebar-ecam.txt"],
         "rebar_gop" => &["\\tx-rebar-gop.txt"],
         "rebar_then_tx" => &["\\tx-rebar-then-tx.txt"],
-        "rebar_fit" => &["\\tx-rebar-fit-enforce.txt"],
         "rebar_place" => &["\\tx-rebar-place.txt"],
+        // Ini-only arms on purpose (the agitate_stage precedent): no
+        // marker-file fast path for the expansion surface.
+        "rebar_expand" => &[],
+        "rebar_place_at" => &[],
         "rebar_force" => &["\\tx-rebar-force.txt"],
         "no_asset_cache" => &["\\tx-no-asset-cache.txt"],
         "wpr" => &["\\tx-small-wpr.txt", "\\tx-big-wpr.txt"],
@@ -461,6 +484,171 @@ fn num_value(e: &Entry, min: u64, max: u64, errs: &mut Vec<String>) -> Option<u6
     }
 }
 
+/// Parse one byte-size token used by the human-friendly ReBAR inputs:
+/// `0x<hex>` (bytes), or a decimal number with an `MB`/`GB` suffix
+/// (case-insensitive; binary units: 1 MB = 2^20, 1 GB = 2^30 bytes - the
+/// Windows/address-space convention, e.g. 128GB = 0x2000000000).
+fn parse_byte_size(s: &str) -> Option<u64> {
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if h.is_empty() {
+            return None;
+        }
+        return u64::from_str_radix(h, 16).ok();
+    }
+    let up = s.to_ascii_uppercase();
+    let (digits, mult) = if let Some(d) = up.strip_suffix("GB") {
+        (d, 1u64 << 30)
+    } else if let Some(d) = up.strip_suffix("MB") {
+        (d, 1u64 << 20)
+    } else {
+        return None;
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok()?.checked_mul(mult)
+}
+
+/// Exact power-of-two MiB size -> ReBAR size_idx (`1 MiB << idx`).
+fn size_token_to_idx(bytes: u64) -> Option<u32> {
+    if bytes < (1 << 20) || !bytes.is_power_of_two() {
+        return None;
+    }
+    let idx = bytes.trailing_zeros() - 20;
+    (idx <= 63).then_some(idx)
+}
+
+/// `rebar_place_at = <base>/<len>` (each side bytes): a host-decode pool
+/// that bounds Stage B expansion when the EFI-readable descriptors are
+/// allocations, not capacity (the Z170-A 289 MiB lesson). Each side takes
+/// `0x<hex>` bytes or a human-friendly `<n>GB` / `<n>MB` (binary units,
+/// e.g. `128GB/64GB` == `0x2000000000/0x1000000000`).
+fn parse_place_at(v: &str, line: u32, errs: &mut Vec<String>) -> Option<(u64, u64)> {
+    let mut bad = |why: &str| {
+        errs.push(format!(
+            "{INI_PATH} line {line}: rebar_place_at wants '<base>/<len>' where each side is 0x<hex> bytes or <n>GB / <n>MB (1GB = 2^30 bytes, e.g. 128GB/64GB or 0x2000000000/0x1000000000), got '{v}' - {why}"
+        ));
+    };
+    let Some((b, l)) = v.split_once('/') else {
+        bad("no '/' separator");
+        return None;
+    };
+    let (Some(base), Some(len)) = (parse_byte_size(b), parse_byte_size(l)) else {
+        bad("size parse failed");
+        return None;
+    };
+    if base == 0 || len == 0 || base.checked_add(len.saturating_sub(1)).is_none() {
+        bad("zero or overflowing range");
+        return None;
+    }
+    Some((base, len))
+}
+
+/// Left side of `rebar = <target>/<advertise>`: `0` (do not write the
+/// select), a decimal size_idx 1..=19, or a size token (`512MB`, `2GB`,
+/// `32GB`) converted to its exact `1 MiB << idx` index.
+fn parse_rebar_select(text: &str) -> Result<u32, String> {
+    if text == "0" {
+        return Ok(0);
+    }
+    if let Ok(n) = text.parse::<u32>() {
+        return if (1..=19).contains(&n) {
+            Ok(n)
+        } else {
+            Err(format!(
+                "rebar target '{text}' out of range: size_idx wants 0..=19 (0 = don't write)"
+            ))
+        };
+    }
+    if let Some(bytes) = parse_byte_size(text) {
+        return match size_token_to_idx(bytes) {
+            Some(idx) if (1..=19).contains(&idx) => Ok(idx),
+            Some(_) => Err(format!(
+                "rebar target '{text}' out of range: aperture size_idx must be 1..=19 (2MB..=512GB)"
+            )),
+            None => Err(format!(
+                "rebar target '{text}' is not a power-of-two MB/GB size (e.g. 512MB, 2GB)"
+            )),
+        };
+    }
+    Err(format!(
+        "rebar target '{text}' is neither a size_idx (0..=19) nor a size like 2GB/512MB"
+    ))
+}
+
+/// Right side of `rebar = <target>/<advertise>`: `0` (do not write the
+/// advertise field), a decimal field 1..=15, or the advertised top size
+/// (`128MB`..=`2TB`, e.g. `32GB` -> field 9, `2GB` -> field 5).
+fn parse_rebar_advertise(text: &str) -> Result<u32, String> {
+    if text == "0" {
+        return Ok(0);
+    }
+    if let Ok(n) = text.parse::<u32>() {
+        return if n <= 15 {
+            Ok(n)
+        } else {
+            Err(format!(
+                "rebar advertise '{text}' out of range: field wants 0..=15 (0 = don't write)"
+            ))
+        };
+    }
+    if let Some(bytes) = parse_byte_size(text) {
+        return match size_token_to_idx(bytes) {
+            Some(top) if (7..=21).contains(&top) => Ok(top - 6),
+            Some(_) => Err(format!(
+                "rebar advertise '{text}' out of range: advertised top must be 128MB..=2TB"
+            )),
+            None => Err(format!(
+                "rebar advertise '{text}' is not a power-of-two MB/GB size (e.g. 32GB, 2GB)"
+            )),
+        };
+    }
+    Err(format!(
+        "rebar advertise '{text}' is neither a field (0..=15) nor a size like 32GB/2GB"
+    ))
+}
+
+/// A 4-character ACPI NameSeg (first byte `_` or A-Z; rest A-Z/0-9/_).
+fn is_name_seg4(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 4 {
+        return false;
+    }
+    let lead = b[0] == b'_' || b[0].is_ascii_uppercase();
+    lead && b[1..]
+        .iter()
+        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// Parse a comma-separated list of 4-char caller NameSegs (`arm_seg`).
+/// Empty entries, duplicates and non-NameSeg tokens are refusals.
+fn parse_arm_seg_list(v: &str, line: u32, errs: &mut Vec<String>) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in v.split(',') {
+        let s = trim_ascii_ws(raw);
+        if !is_name_seg4(s) {
+            errs.push(format!(
+                "{INI_PATH} line {line}: arm_seg entry '{s}' is not a 4-char ACPI NameSeg (A-Z/0-9/_, first char A-Z or _)"
+            ));
+            return None;
+        }
+        if out.iter().any(|x| x == s) {
+            errs.push(format!(
+                "{INI_PATH} line {line}: arm_seg entry '{s}' listed twice"
+            ));
+            return None;
+        }
+        out.push(s.to_string());
+    }
+    if out.is_empty() {
+        errs.push(format!(
+            "{INI_PATH} line {line}: arm_seg needs at least one 4-char caller NameSeg"
+        ));
+        return None;
+    }
+    Some(out)
+}
+
 /// Validate the parsed entries against the arm schema and detect
 /// ini-vs-marker conflicts. `marker` answers "is this marker file present
 /// on the stick" (the loader wires `probe_file` in; tests wire a set).
@@ -473,6 +661,9 @@ pub fn resolve(
 ) -> Result<Resolved, Vec<String>> {
     let mut r = Resolved::default();
     let mut errs: Vec<String> = Vec::new();
+    let mut method_key_seen = false;
+    let mut arm_seg_key_seen = false;
+    let mut inline_arm_seg_seen = false;
     for e in entries {
         // Conflict first: every governed key fights its whole marker set,
         // independently of value validity - a double-set arm is refused
@@ -559,18 +750,16 @@ pub fn resolve(
             "ebs_watch" => r.ebs_watch = flag_value(e, &mut errs).unwrap_or(false),
             "ebs_selftest" => r.ebs_selftest = flag_value(e, &mut errs).unwrap_or(false),
             "host_probe" => r.host_probe = flag_value(e, &mut errs).unwrap_or(false),
-            "acpi_dump" => r.acpi_dump = flag_value(e, &mut errs).unwrap_or(false),
             "gop_no_reorder" => r.gop_no_reorder = flag_value(e, &mut errs).unwrap_or(false),
             "rebar_gop" => r.rebar_gop = flag_value(e, &mut errs).unwrap_or(false),
             "rebar_then_tx" => r.rebar_then_tx = flag_value(e, &mut errs).unwrap_or(false),
             "rebar_place" => r.rebar_place = flag_value(e, &mut errs).unwrap_or(false),
-            "rebar_force" => r.rebar_force = flag_value(e, &mut errs).unwrap_or(false),
-            "rebar_fit" => {
-                r.rebar_fit = enum_value(e, &["log", "enforce"], &mut errs).map(|s| match s {
-                    "enforce" => RebarFit::Enforce,
-                    _ => RebarFit::Log,
-                });
+            "rebar_expand" => r.rebar_expand = flag_value(e, &mut errs).unwrap_or(false),
+            "rebar_place_at" => {
+                r.rebar_place_at = need_value(e, &mut errs)
+                    .and_then(|v| parse_place_at(v, e.line, &mut errs));
             }
+            "rebar_force" => r.rebar_force = flag_value(e, &mut errs).unwrap_or(false),
             "acpi_patch" => {
                 // Gate over \tx-acpi-patch.txt (scan = read-only tier,
                 // patch = pinned-descriptor write tier, all = descriptor-
@@ -592,6 +781,47 @@ pub fn resolve(
                     "gc6" | "GC6" => AcpiTier::Gc6,
                     _ => unreachable!("enum_value only returns listed values"),
                 });
+            }
+            "acpi_patch_method" => {
+                method_key_seen = true;
+                if let Some(v) = need_value(e, &mut errs) {
+                    if v == "full_nop" {
+                        r.acpi_patch_method = AcpiPatchMethod::FullNop;
+                    } else if v == "arm_seg" {
+                        r.acpi_patch_method = AcpiPatchMethod::ArmSeg;
+                    } else if let Some(list) = v.strip_prefix("arm_seg:") {
+                        inline_arm_seg_seen = true;
+                        r.acpi_patch_method = AcpiPatchMethod::ArmSeg;
+                        if arm_seg_key_seen {
+                            errs.push(format!(
+                                "{INI_PATH} line {}: caller list given both inline (arm_seg:<list>) and via the separate 'arm_seg' key - keep one",
+                                e.line
+                            ));
+                        }
+                        if let Some(segs) = parse_arm_seg_list(list, e.line, &mut errs) {
+                            r.arm_seg = segs;
+                        }
+                    } else {
+                        errs.push(format!(
+                            "{INI_PATH} line {}: acpi_patch_method wants 'full_nop', 'arm_seg', or 'arm_seg:<SEG>[,<SEG>...]', got '{v}'",
+                            e.line
+                        ));
+                    }
+                }
+            }
+            "arm_seg" => {
+                arm_seg_key_seen = true;
+                if inline_arm_seg_seen {
+                    errs.push(format!(
+                        "{INI_PATH} line {}: caller list given both via the separate 'arm_seg' key and inline (arm_seg:<list>) - keep one",
+                        e.line
+                    ));
+                }
+                if let Some(v) = need_value(e, &mut errs) {
+                    if let Some(segs) = parse_arm_seg_list(v, e.line, &mut errs) {
+                        r.arm_seg = segs;
+                    }
+                }
             }
             "no_asset_cache" => r.no_asset_cache = flag_value(e, &mut errs).unwrap_or(false),
             "wpr" => {
@@ -644,44 +874,32 @@ pub fn resolve(
                     "read" => Some(RebarSetting::Read),
                     "scan" => Some(RebarSetting::Scan),
                     _ => {
-                        // Grammar is ALWAYS "<target>/<advertise>"; 0 on a
-                        // side = do not write that side, "0/0" = skip the
-                        // whole arm. Bare ("11") and half-slash ("9/", "/9")
-                        // forms are refused - with 0 meaning "skip", there is
-                        // no reason to keep three spellings for one intent.
-                        // target 1..=19, advertise 0..=15.
+                        // Grammar is ALWAYS "<target>/<advertise>"; each
+                        // side is either a size_idx (target 0..=19,
+                        // advertise field 0..=15) or a human-sized token
+                        // (left = selected aperture, right = advertised
+                        // top; e.g. 2GB/32GB == 11/9, 32GB/32GB == 15/9).
+                        // 0 on a side = do not write that side, "0/0" =
+                        // skip the whole arm. Bare ("11") and half-slash
+                        // ("9/", "/9") forms are refused.
                         let Some((s, a)) = v.split_once('/') else {
                             errs.push(format!(
-                                "{INI_PATH} line {}: rebar wants 'read', 'scan' or '<target>/<advertise>' (0 = don't write that side, e.g. '{v}/0' or '0/0'), got '{v}'",
+                                "{INI_PATH} line {}: rebar wants 'read', 'scan' or '<target>/<advertise>' (size_idx or sizes like 2GB/32GB; 0 = don't write that side, e.g. '{v}/0' or '0/0'), got '{v}'",
                                 e.line
                             ));
                             return None;
                         };
-                        let bad = |what: &str, got: &str, lo: u32, hi: u32| {
-                            format!(
-                                "{INI_PATH} line {}: rebar {what} '{got}' out of range {lo}..={hi}",
-                                e.line
-                            )
+                        let sel = match parse_rebar_select(s) {
+                            Ok(x) => x,
+                            Err(why) => {
+                                errs.push(format!("{INI_PATH} line {}: {why}", e.line));
+                                return None;
+                            }
                         };
-                        let (sel, adv) = match (s.parse::<u32>(), a.parse::<u32>()) {
-                            (Ok(sel), Ok(adv))
-                                if (0..=19).contains(&sel) && (0..=15).contains(&adv) =>
-                            {
-                                (sel, adv)
-                            }
-                            (Ok(sel), _) if sel > 19 => {
-                                errs.push(bad("target", s, 0, 19));
-                                return None;
-                            }
-                            (_, Ok(adv)) if adv > 15 => {
-                                errs.push(bad("advertise", a, 0, 15));
-                                return None;
-                            }
-                            _ => {
-                                errs.push(format!(
-                                    "{INI_PATH} line {}: rebar wants '<target>/<advertise>' as plain decimals, got '{v}'",
-                                    e.line
-                                ));
+                        let adv = match parse_rebar_advertise(a) {
+                            Ok(x) => x,
+                            Err(why) => {
+                                errs.push(format!("{INI_PATH} line {}: {why}", e.line));
                                 return None;
                             }
                         };
@@ -714,6 +932,19 @@ pub fn resolve(
                 e.line, e.key
             )),
         }
+    }
+    // A separate `arm_seg` list implies arm_seg mode when the method key
+    // is absent; pairing it with an explicit `full_nop` is a refusal.
+    if arm_seg_key_seen && !method_key_seen {
+        r.acpi_patch_method = AcpiPatchMethod::ArmSeg;
+    }
+    if arm_seg_key_seen
+        && method_key_seen
+        && r.acpi_patch_method == AcpiPatchMethod::FullNop
+    {
+        errs.push(format!(
+            "{INI_PATH}: 'arm_seg' conflicts with acpi_patch_method = full_nop - remove arm_seg or set acpi_patch_method = arm_seg"
+        ));
     }
     if errs.is_empty() {
         Ok(r)
@@ -892,12 +1123,45 @@ mod tests {
     }
 
     #[test]
-    fn rebar_fit_and_place_shapes() {
-        assert_eq!(resolve_ok("rebar_fit = log").rebar_fit, Some(RebarFit::Log));
+    fn rebar_accepts_human_size_inputs() {
+        // Left = selected aperture size; right = advertised top size.
         assert_eq!(
-            resolve_ok("rebar_fit = enforce").rebar_fit,
-            Some(RebarFit::Enforce)
+            resolve_ok("rebar = 32GB/32GB").rebar,
+            Some(RebarSetting::Pair { select: 15, advertise: 9 })
         );
+        assert_eq!(
+            resolve_ok("rebar = 2GB/32GB").rebar,
+            Some(RebarSetting::Pair { select: 11, advertise: 9 })
+        );
+        assert_eq!(
+            resolve_ok("rebar = 512MB/32GB").rebar,
+            Some(RebarSetting::Pair { select: 9, advertise: 9 })
+        );
+        assert_eq!(
+            resolve_ok("rebar = 32GB/2GB").rebar,
+            Some(RebarSetting::Pair { select: 15, advertise: 5 })
+        );
+        assert_eq!(
+            resolve_ok("rebar = 0/32GB").rebar,
+            Some(RebarSetting::Pair { select: 0, advertise: 9 })
+        );
+        assert_eq!(
+            resolve_ok("rebar = 2GB/0").rebar,
+            Some(RebarSetting::Pair { select: 11, advertise: 0 })
+        );
+        assert_eq!(
+            resolve_ok("rebar = 32gb/32gb").rebar,
+            Some(RebarSetting::Pair { select: 15, advertise: 9 })
+        );
+        // non-power-of-two / below the smallest representable rung / bare:
+        assert!(!resolve_err("rebar = 3GB/32GB").is_empty());
+        assert!(!resolve_err("rebar = 1MB/32GB").is_empty());
+        assert!(!resolve_err("rebar = 2GB/64MB").is_empty());
+        assert!(!resolve_err("rebar = 2GB").is_empty());
+    }
+
+    #[test]
+    fn rebar_place_and_force_shapes() {
         assert!(resolve_ok("rebar_place").rebar_place);
         assert!(resolve_ok("rebar_place = true").rebar_place);
         assert!(!resolve_ok("rebar_place = false").rebar_place);
@@ -905,9 +1169,58 @@ mod tests {
         assert!(resolve_ok("rebar_force = true").rebar_force);
         assert!(!resolve_ok("rebar_force = false").rebar_force);
         // unknown values are refusals, not silent defaults
-        assert!(!resolve_err("rebar_fit = maybe").is_empty());
         assert!(!resolve_err("rebar_place = perhaps").is_empty());
         assert!(!resolve_err("rebar_force = perhaps").is_empty());
+        // rebar_fit was removed: the key is now an unsupported-key warning
+        // (no effect) and its marker no longer conflicts with anything.
+        assert_eq!(markers_for("rebar_fit"), &[] as &[&str]);
+    }
+
+    #[test]
+    fn rebar_expand_and_place_at_shapes() {
+        // rebar_expand: ini-only boolean tier (no marker fast path).
+        assert!(resolve_ok("rebar_expand").rebar_expand);
+        assert!(resolve_ok("rebar_expand = true").rebar_expand);
+        assert!(!resolve_ok("rebar_expand = false").rebar_expand);
+        assert!(!resolve_err("rebar_expand = perhaps").is_empty());
+        assert_eq!(markers_for("rebar_expand"), &[] as &[&str]);
+        // rebar_place_at: pinned ceiling pool, 0x hex bytes or human GB/MB.
+        assert_eq!(
+            resolve_ok("rebar_place_at = 0x2000000000/0x800000000").rebar_place_at,
+            Some((0x2000_0000_00, 0x8_0000_0000))
+        );
+        assert_eq!(
+            resolve_ok("rebar_place_at = 0x4000000000/0x100000000").rebar_place_at,
+            Some((0x4000_0000_00, 0x1_0000_0000))
+        );
+        assert_eq!(
+            resolve_ok("rebar_place_at = 128GB/64GB").rebar_place_at,
+            Some((0x2000_0000_00, 0x1000_0000_00))
+        );
+        assert_eq!(
+            resolve_ok("rebar_place_at = 128gb/64gb").rebar_place_at,
+            Some((0x2000_0000_00, 0x1000_0000_00))
+        );
+        assert_eq!(
+            resolve_ok("rebar_place_at = 0x2000000000/64GB").rebar_place_at,
+            Some((0x2000_0000_00, 0x1000_0000_00))
+        );
+        assert_eq!(
+            resolve_ok("rebar_place_at = 512MB/2GB").rebar_place_at,
+            Some((0x2000_0000, 0x8000_0000))
+        );
+        assert_eq!(resolve_ok("rebar = read").rebar_place_at, None);
+        assert_eq!(markers_for("rebar_place_at"), &[] as &[&str]);
+        // decimal without unit / missing side / zero / overflow: refusals
+        assert!(!resolve_err("rebar_place_at = 2000000000/800000000").is_empty());
+        assert!(!resolve_err("rebar_place_at = 0GB/64GB").is_empty());
+        assert!(!resolve_err("rebar_place_at = 128GB/0").is_empty());
+        assert!(!resolve_err("rebar_place_at = 1.5GB/2GB").is_empty());
+        assert!(!resolve_err("rebar_place_at = 999999999999GB/2GB").is_empty());
+        assert!(!resolve_err("rebar_place_at = 0x2000000000").is_empty());
+        assert!(!resolve_err("rebar_place_at = 0x0/0x1000").is_empty());
+        assert!(!resolve_err("rebar_place_at = 0xffffffffffffffff/0x10").is_empty());
+        assert!(!resolve_err("rebar_place_at").is_empty());
     }
 
     #[test]
@@ -929,6 +1242,66 @@ mod tests {
         // deliberately NOT in the marker-conflict map: the key gates the
         // descriptor file, the loader folds them at the arm site
         assert_eq!(markers_for("acpi_patch"), &[] as &[&str]);
+    }
+
+    #[test]
+    fn acpi_patch_method_shapes() {
+        // Default is full_nop with no arm_seg list.
+        let r = resolve_ok("output = quiet");
+        assert_eq!(r.acpi_patch_method, AcpiPatchMethod::FullNop);
+        assert!(r.arm_seg.is_empty());
+
+        let r = resolve_ok("acpi_patch_method = full_nop");
+        assert_eq!(r.acpi_patch_method, AcpiPatchMethod::FullNop);
+        assert!(r.arm_seg.is_empty());
+
+        // Bare arm_seg = automatic call-graph selection (empty list).
+        let r = resolve_ok("acpi_patch_method = arm_seg");
+        assert_eq!(r.acpi_patch_method, AcpiPatchMethod::ArmSeg);
+        assert!(r.arm_seg.is_empty());
+
+        // Inline developer list (option 2 form) and separate key (option 1).
+        let r = resolve_ok("acpi_patch_method = arm_seg:_OSC,VDOF,_PS3,NVJT");
+        assert_eq!(r.acpi_patch_method, AcpiPatchMethod::ArmSeg);
+        assert_eq!(r.arm_seg, ["_OSC", "VDOF", "_PS3", "NVJT"]);
+        let r = resolve_ok("arm_seg = _OSC,VDOF\nacpi_patch_method = arm_seg");
+        assert_eq!(r.acpi_patch_method, AcpiPatchMethod::ArmSeg);
+        assert_eq!(r.arm_seg, ["_OSC", "VDOF"]);
+        // Separate key alone implies arm_seg mode.
+        let r = resolve_ok("arm_seg = _PS3");
+        assert_eq!(r.acpi_patch_method, AcpiPatchMethod::ArmSeg);
+        assert_eq!(r.arm_seg, ["_PS3"]);
+
+        // Refusals: bare/unknown method value, malformed list, duplicate
+        // entry, conflicting full_nop + arm_seg, double list definition.
+        assert!(!resolve_err("acpi_patch_method").is_empty());
+        assert!(!resolve_err("acpi_patch_method = auto").is_empty());
+        assert!(!resolve_err("acpi_patch_method = arm_seg:").is_empty());
+        assert!(!resolve_err("acpi_patch_method = arm_seg:OSC").is_empty());
+        assert!(!resolve_err("acpi_patch_method = arm_seg:osc").is_empty());
+        assert!(!resolve_err("acpi_patch_method = arm_seg:_OSC,").is_empty());
+        assert!(!resolve_err("arm_seg = _OSC,_OSC").is_empty());
+        assert!(!resolve_err("acpi_patch_method = full_nop\narm_seg = _OSC").is_empty());
+        assert!(!resolve_err(
+            "acpi_patch_method = arm_seg:_OSC\narm_seg = VDOF"
+        )
+        .is_empty());
+        assert_eq!(markers_for("acpi_patch_method"), &[] as &[&str]);
+        assert_eq!(markers_for("arm_seg"), &[] as &[&str]);
+    }
+
+    #[test]
+    fn acpi_dump_arm_removed() {
+        // The old tx.ini key is now an unknown key (warning, ignored);
+        // its marker is no longer in any conflict map; scan carries the
+        // raw dump behavior.
+        assert_eq!(markers_for("acpi_dump"), &[] as &[&str]);
+        let es = entries("acpi_dump = true\n");
+        let mut w = StdVec::new();
+        let mut no = |_: &str| false;
+        let r = resolve(&es, &mut no, &mut w).expect("unknown key only warns");
+        assert_eq!(r, Resolved::default());
+        assert!(w.iter().any(|s| s.contains("unknown key 'acpi_dump'")));
     }
 
     // ---- resolver: conflicts -----------------------------------------

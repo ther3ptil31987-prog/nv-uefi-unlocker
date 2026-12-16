@@ -25,6 +25,8 @@ mod logging;
 mod pci;
 #[cfg(feature = "diag")]
 mod platform;
+#[cfg(feature = "diag")]
+mod rebar_place;
 mod preflight;
 #[cfg(feature = "diag")]
 mod revive;
@@ -173,11 +175,9 @@ fn main() -> Status {
         chainload::reconnect_block_devices("EARLY");
     }
 
-    // Phase: ACPI-DUMP (\tx-acpi-dump.txt, read-only). Runs before the
-    // confirm so an aborted run still produces the tables; independent of
-    // any GPU. See acpi_dump.rs for why this exists (power-ownership
-    // questions end in the platform AML, FAQ #relock).
-    acpi_dump::run_if_marker();
+    // Raw ACPI table dumping is no longer a separate pre-confirm arm: the
+    // acpi_patch scan tier (`acpi_patch::run_scan`) performs the dump into
+    // \acpi\ after CONFIRM=Proceed along with its read-only classification.
 
     // Phase: FLUSH knob (issue #38 follow-up). Optional per-stick cadence
     // for the count-based log flushes; stage-marker flushes are unaffected.
@@ -368,13 +368,14 @@ fn main() -> Status {
     // (emergency FLR + handoff + next card), so there is no post-phase
     // halt branch here anymore.
 
-    // Phase: ACPI-PATCH (\tx-acpi-patch.txt descriptor - #331 hybrid
-    // relock research). WRITE arm, so it lives past the confirm gate:
-    // after the transaction, before any OS loader starts. Pins target
-    // ACPI tables by full-table SHA-256 and applies same-length byte
-    // edits with read-back verification; volatile (tables rebuild from
-    // flash each boot), the opposite of a persistent setup write. An
-    // absent descriptor file leaves the arm inert. See acpi_patch.rs.
+    // Phase: ACPI-PATCH (\tx-acpi-patch.txt descriptor / tx.ini
+    // acpi_patch; scan also dumps raw tables to \acpi\ - #331 hybrid
+    // relock research). Lives past the confirm gate: after the
+    // transaction, before any OS loader starts. Pins target ACPI tables
+    // by full-table SHA-256 and applies same-length byte edits with
+    // read-back verification; volatile (tables rebuild from flash each
+    // boot), the opposite of a persistent setup write. An absent
+    // descriptor/arm leaves it inert. See acpi_patch.rs.
     if confirmed_proceed {
         acpi_patch::run_if_descriptor(&gpus);
     }
@@ -645,14 +646,13 @@ fn tx_one_card(g: &pci::FoundGpu) -> CardOutcome {
     // Stage A platform preflight (2026-12): read-only, BEFORE claim/SBR.
     // It parses the config-space bridge windows (authoritative) plus the
     // ACPI _CRS (hint), computes the demand the advertisement creates and
-    // the fitting rung, and logs PLATFORM-* lines. `rebar_fit = enforce`
-    // uses the plan; the default log mode keeps the requested pair.
-    // A refusal here costs neither the claim nor the SBR/black screen.
+    // the fitting rung, and logs PLATFORM-* lines. It never changes the
+    // requested pair (rebar_fit/its enforce arm were removed 2026-12-16;
+    // rebar_force is only the separate floor-guard diagnostic).
     let mut rebar_pair = match rebar_setting {
         Some(txini::RebarSetting::Pair { select, advertise }) => Some((select, advertise)),
         _ => None,
     };
-    let mut rebar_skip = false;
 
     // Warm/resume entry gate (2026-12-10): the S4 resume boot re-runs this
     // loader (owner-confirmed - the hang log was overwritten by the next
@@ -698,23 +698,7 @@ fn tx_one_card(g: &pci::FoundGpu) -> CardOutcome {
     // to plan, so let the existing no-write arm run unchanged.
     if let Some((select, advertise)) = rebar_pair.filter(|&(s, a)| s != 0 || a != 0) {
         let turing = asset_family(g.device_id).map(tx::family_is_turing).unwrap_or(false);
-        let enforce = config::rebar_fit_enforce();
-        let decision = platform::preflight(&pci, g, select as u8, advertise as u8, turing, enforce);
-        rebar_pair = decision.pair.map(|(s, a)| (s as u32, a as u32));
-        if enforce && decision.pair.is_none() {
-            info!(
-                "REBAR-PREFLIGHT: enforce refuses the rebar arm (limit {:?}, fits={}, \
-                 enforceable={}) - no rebar writes this boot; the unlock transaction (if \
-                 armed) continues",
-                decision.plan.limit, decision.plan.fits, decision.plan.enforceable
-            );
-            rebar_skip = true;
-        }
-    }
-    if rebar_skip && !rebar_then_tx {
-        info!("REBAR-PREFLIGHT: rebar-only arm refused - handing off without GPU writes");
-        tx::handoff_out(&pci);
-        return CardOutcome::Attempted;
+        platform::preflight(&pci, g, select as u8, advertise as u8, turing);
     }
 
     // rebar_then_tx (2026-11-24): run the rebar pair AND the full unlock
@@ -749,22 +733,65 @@ fn tx_one_card(g: &pci::FoundGpu) -> CardOutcome {
                     info!("REBAR: SBR left the device unverifiable - halting without chain-load (power off completely, remove the stick, boot normally)");
                 }
                 if sbr_ok {
+                    // Stage B placement (2026-12-16, issue #335): BEFORE the
+                    // pair, so the size-select write never creates an
+                    // out-of-window decode - not even transiently. The pair
+                    // then reads the already-aligned base and its floor
+                    // guard passes naturally. Opt-in: `rebar_place` /
+                    // `\tx-rebar-place.txt` (move tier), `rebar_expand`
+                    // (window tier), `rebar_place_at = <hex>/<hex>`
+                    // (operator-pinned host-decode ceiling, implies both).
+                    // A refusal means the unplaced select is the #335
+                    // hard-hang shape: zero XVE writes this boot.
+                    let mut place_ok = true;
+                    if rebar_idx != 0
+                        && (config::flag(config::FlagArm::RebarPlace)
+                            || config::rebar_expand()
+                            || config::rebar_place_at().is_some())
+                    {
+                        match rebar_place::run(&gpu, g, rebar_idx as u8) {
+                            rebar_place::Outcome::InPlace => {}
+                            rebar_place::Outcome::Placed { base, expanded } => info!(
+                                "REBAR: rebar_place placed the aperture (base {base:#x}, \
+                                 expanded={expanded}) - continuing to the pair"
+                            ),
+                            rebar_place::Outcome::Refused => place_ok = false,
+                        }
+                    }
+                    if !place_ok {
+                        info!(
+                            "REBAR: rebar_place refused this geometry - skipping the pair (the \
+                             unplaced select would decode outside the parent window and hard-hang \
+                             the handoff, issue #335); zero rebar writes this boot"
+                        );
+                    }
                     // 0 on a side = that write is skipped; the ECAM route
                     // never carried an advertise field (config 0xBC0 only),
                     // so target=0 on ECAM degenerates to a claim+SBR-only
                     // round trip (still a valid straps re-latch arm).
-                    let pair = if ecam_route {
+                    let pair = if place_ok && ecam_route {
                         tx::run_rebar_ecam(&pci, rebar_idx, rebar_adv)
-                    } else {
+                    } else if place_ok {
                         tx::run_rebar_mmio(&gpu, rebar_idx, rebar_adv)
+                    } else {
+                        Ok(())
                     };
                     match pair {
                         Ok(()) => {
                             let gop_reconnect = config::flag(config::FlagArm::RebarGop);
-                            info!(
-                                "SELECTOR RESULT: rebar pair written and readback-verified - {} before chaining",
-                                if gop_reconnect { "rebuilding the console GOP (rebar-gop ablation arm)" } else { "dark handoff" }
-                            );
+                            if place_ok {
+                                info!(
+                                    "SELECTOR RESULT: rebar pair written and readback-verified - {} before chaining",
+                                    if gop_reconnect { "rebuilding the console GOP (rebar-gop ablation arm)" } else { "dark handoff" }
+                                );
+                            } else {
+                                // place refused -> the pair above was a no-op;
+                                // the log must not claim a verified write.
+                                info!(
+                                    "SELECTOR RESULT: rebar pair SKIPPED - rebar_place refused the \
+                                     geometry (zero rebar writes this boot; handoff unchanged)"
+                                );
+                            }
                             if gop_reconnect {
                                 if let Err(e) =
                                     crate::gop_native::recover(g.handle, gpu.pci, claim.initial_attrs)

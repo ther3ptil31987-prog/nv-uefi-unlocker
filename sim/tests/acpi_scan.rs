@@ -930,3 +930,480 @@ fn synthetic_call_caller_parent_disambiguates() {
         .is_ok());
 }
 
+
+/// Synthetic table for arm_seg call-edge planning: anchored PEG1 with a
+/// PowerResource PXP_._OFF target, an ambient `_PS3` caller and an
+/// explicit `_EJ0` caller. Both call PXP_._OFF via a relative DualName.
+fn build_arm_seg_table() -> Vec<u8> {
+    let call = call_name(0, &["PXP_", "_OFF"]);
+    let ps3 = method("_PS3", &call);
+    let ej0 = method("_EJ0", &call);
+    let adr = name_dword("_ADR", 0x0001_0000);
+    let callers = scope_abs(
+        &["_SB_", "PC00", "PEG1"],
+        &cat(&[&adr, &ps3, &ej0]),
+    );
+    let target = power_res("PXP_", &method("_OFF", &[0xA3]));
+    let pr_scope = scope_abs(&["_SB_", "PC00", "PEG1"], &target);
+    let body = [callers, pr_scope].concat();
+    let mut t = header(b"SSDT", body.len());
+    t.extend_from_slice(&body);
+    acpi_patch_core::fix_checksum(&mut t);
+    t
+}
+
+#[test]
+fn auto_arm_seg_auto_and_explicit_caller_modes() {
+    use acpi_auto_core::{plan_auto_with_method, PatchMethod, PlanMode};
+
+    // Auto call graph: _EJ0 is explicit reachable (and PXP_._OFF is its
+    // callee); only the ambient _PS3 -> PXP_._OFF edge is patched.
+    let mut tables = vec![TableScan::new(build_arm_seg_table()).expect("table ok")];
+    let plan = plan_auto_with_method(
+        &mut tables,
+        1,
+        PlanMode::D3,
+        PatchMethod::ArmSeg,
+        &[],
+    );
+    assert!(plan.refusal.is_none(), "refusal: {:?} notes: {:?}", plan.refusal, plan.notes);
+    assert_eq!(plan.targets.len(), 1);
+    assert_eq!(plan.targets[0].name, "_OFF");
+    let edits: Vec<_> = plan.tables.iter().flat_map(|tp| tp.edits.iter()).collect();
+    assert_eq!(edits.len(), 1, "edits: {edits:?} notes: {:?}", plan.notes);
+    let e = edits[0];
+    assert!(e.new[..e.len].iter().all(|&b| b == 0xA3));
+    assert_eq!(e.len, 9, "PXP_._OFF DualName is 9 bytes");
+    assert!(plan.notes.iter().any(|n| n.contains("arm_seg auto call-graph")));
+    assert!(plan.notes.iter().any(|n| n.contains("1 call edge(s) patchable")));
+
+    // Apply the single call-edge edit; target body remains untouched and
+    // verify_applied/checksum/rollback all work through the same engine.
+    let ti = plan.tables[0].table;
+    let target_body = plan.targets[0].body;
+    let patched = tables[ti].buf.clone();
+    acpi_patch_core::verify_edits(&patched, &plan.tables[0].edits).unwrap();
+    acpi_patch_core::apply(&mut tables[ti].buf, &plan.tables[0].edits);
+    acpi_patch_core::verify_applied(&tables[ti].buf, b"SSDT", &plan.tables[0].edits)
+        .unwrap();
+    assert!(acpi_patch_core::checksum_ok(&tables[ti].buf));
+    assert_eq!(
+        &tables[ti].buf[target_body.0..target_body.1],
+        &patched[target_body.0..target_body.1],
+        "target method body unchanged"
+    );
+    acpi_patch_core::rollback(&mut tables[ti].buf, &plan.tables[0].edits);
+    assert_eq!(tables[ti].buf, patched);
+
+    // Explicit caller list: only listed caller NameSegs are patched.
+    let mut tables = vec![TableScan::new(build_arm_seg_table()).expect("table ok")];
+    let plan = plan_auto_with_method(
+        &mut tables,
+        1,
+        PlanMode::D3,
+        PatchMethod::ArmSeg,
+        &[String::from("_PS3")],
+    );
+    assert!(plan.refusal.is_none(), "refusal: {:?}", plan.refusal);
+    assert_eq!(plan.tables.iter().map(|tp| tp.edits.len()).sum::<usize>(), 1);
+    assert!(plan.notes.iter().any(|n| n.contains("explicit caller list")));
+
+    // Listing an unknown caller = no patchable site -> fail-closed refusal.
+    let mut tables = vec![TableScan::new(build_arm_seg_table()).expect("table ok")];
+    let plan = plan_auto_with_method(
+        &mut tables,
+        1,
+        PlanMode::D3,
+        PatchMethod::ArmSeg,
+        &[String::from("NOPE")],
+    );
+    assert!(plan.refusal.is_some(), "unknown caller must refuse");
+    assert!(plan.tables.is_empty(), "refusal must plan zero writes");
+}
+
+#[test]
+fn auto_arm_seg_requires_ej_root_in_auto_mode() {
+    use acpi_auto_core::{plan_auto_with_method, PatchMethod, PlanMode};
+    // Table with target + ambient caller but no _EJ0/_EJ* explicit root:
+    // auto call-graph cannot classify explicit paths, so it refuses.
+    let call = call_name(0, &["PXP_", "_OFF"]);
+    let ps3 = method("_PS3", &call);
+    let adr = name_dword("_ADR", 0x0001_0000);
+    let callers = scope_abs(&["_SB_", "PC00", "PEG1"], &cat(&[&adr, &ps3]));
+    let target = power_res("PXP_", &method("_OFF", &[0xA3]));
+    let pr_scope = scope_abs(&["_SB_", "PC00", "PEG1"], &target);
+    let body = [callers, pr_scope].concat();
+    let mut t = header(b"SSDT", body.len());
+    t.extend_from_slice(&body);
+    let mut tables = vec![TableScan::new(t).expect("table ok")];
+    let plan = plan_auto_with_method(&mut tables, 1, PlanMode::D3, PatchMethod::ArmSeg, &[]);
+    assert!(plan.refusal.as_deref().unwrap_or("").contains("_EJ*"));
+    assert!(plan.tables.is_empty());
+}
+
+#[test]
+fn real_y9000k_arm_seg_auto_call_graph() {
+    use acpi_auto_core::{plan_auto_with_method, PatchMethod, PlanMode};
+    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../.y9000k-acpi-hybrid/acpi");
+    let entries = match std::fs::read_dir(base) {
+        Ok(e) => e,
+        Err(_) => return, // local untracked corpus; skip elsewhere
+    };
+    let mut files: Vec<_> = entries
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
+            n.ends_with(".aml") && (n.starts_with("dsdt") || n.starts_with("ssdt"))
+        })
+        .collect();
+    files.sort();
+    let load = || -> Vec<TableScan> {
+        files
+            .iter()
+            .map(|f| TableScan::new(std::fs::read(f).expect("read aml")).expect("table ok"))
+            .collect()
+    };
+    let mut tables = load();
+    let plan = plan_auto_with_method(
+        &mut tables,
+        1,
+        PlanMode::All,
+        PatchMethod::ArmSeg,
+        &[],
+    );
+    assert!(
+        plan.refusal.is_none(),
+        "refusal: {:?}; notes: {:?}",
+        plan.refusal,
+        plan.notes
+    );
+    let mut names: Vec<_> = plan.targets.iter().map(|t| t.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, vec!["GC6I", "POFF", "_OFF"]);
+    assert!(plan.notes.iter().any(|n| n.contains("arm_seg auto call-graph")));
+    let mut edits: Vec<(usize, usize, usize)> = plan
+        .tables
+        .iter()
+        .flat_map(|tp| tp.edits.iter().map(move |e| (tp.table, e.off, e.len)))
+        .collect();
+    edits.sort();
+    assert_eq!(
+        edits,
+        vec![
+            // VDOF -> PEG1.POFF (DSDT)
+            (0, 0x67391, 11),
+            // ambient calls to GC6I in other-port PXP_._OFF methods (ssdt-0a)
+            (11, 0x441a, 15),
+            (11, 0x4436, 15),
+            (11, 0x4da5, 15),
+            (11, 0x4dc1, 15),
+            (11, 0x60c9, 15),
+            (11, 0x60e5, 15),
+            (11, 0x6d04, 15),
+            (11, 0x6d20, 15),
+            // _PS3 -> PXP._OFF and NVJT -> GC6I (ssdt-0c)
+            (13, 0x86c, 23),
+            (13, 0x12a1, 15),
+            (13, 0x12ca, 15),
+            // PEGP._OFF wrapper -> PEG1.POFF (ssdt-10)
+            (17, 0xd7, 19),
+        ]
+    );
+    // Explicit path call edges must remain factory-intact:
+    // _EJ0 -> PXP._OFF @ssdt-0c 0x2c89, PXP._OFF -> POFF @ssdt-0a
+    // 0x789d/0x7908, and PXP._OFF -> GC6I @ssdt-0a 0x7840/0x785c.
+    for forbidden in [
+        (13usize, 0x2c89usize),
+        (11, 0x789d),
+        (11, 0x7908),
+        (11, 0x7840),
+        (11, 0x785c),
+    ] {
+        assert!(
+            !edits.iter().any(|&(t, off, _)| (t, off) == forbidden),
+            "explicit edge {forbidden:?} was patched; edits={edits:?}"
+        );
+    }
+    // Apply every planned edit and verify through the real patch engine.
+    for tp in &plan.tables {
+        let ti = tp.table;
+        for e in &tp.edits {
+            assert!(
+                e.new[..e.len].iter().all(|&b| b == 0xA3),
+                "call edit must be all NoOp"
+            );
+            assert_eq!(&e.old[..e.len], &tables[ti].buf[e.off..e.off + e.len]);
+        }
+        acpi_patch_core::verify_edits(&tables[ti].buf, &tp.edits).unwrap();
+        let sig: [u8; 4] = tables[ti].buf[..4].try_into().unwrap();
+        acpi_patch_core::apply(&mut tables[ti].buf, &tp.edits);
+        acpi_patch_core::verify_applied(&tables[ti].buf, &sig, &tp.edits).unwrap();
+        assert!(acpi_patch_core::checksum_ok(&tables[ti].buf));
+    }
+
+    // Developer-pinned caller list: _PS3 + VDOF + NVJT patches only those
+    // arms; other ambient callers and all explicit callers stay untouched.
+    let mut tables = load();
+    let plan = plan_auto_with_method(
+        &mut tables,
+        1,
+        PlanMode::All,
+        PatchMethod::ArmSeg,
+        &[
+            String::from("_PS3"),
+            String::from("VDOF"),
+            String::from("NVJT"),
+        ],
+    );
+    assert!(
+        plan.refusal.is_none(),
+        "refusal: {:?}; notes: {:?}",
+        plan.refusal,
+        plan.notes
+    );
+    assert!(plan.notes.iter().any(|n| n.contains("explicit caller list")));
+    let mut edits: Vec<(usize, usize, usize)> = plan
+        .tables
+        .iter()
+        .flat_map(|tp| tp.edits.iter().map(move |e| (tp.table, e.off, e.len)))
+        .collect();
+    edits.sort();
+    assert_eq!(
+        edits,
+        vec![
+            (0, 0x67391, 11),
+            (13, 0x86c, 23),
+            (13, 0x12a1, 15),
+            (13, 0x12ca, 15),
+        ]
+    );
+}
+
+
+#[test]
+fn warning_arm_y9000k_flags_explicit_hotswitch_path() {
+    use acpi_auto_core::{
+        explicit_conflict_targets, explicit_graph, explicit_report_lines,
+        plan_auto_with_method, plan_auto_with_mode, target_callers, PatchMethod, PlanMode,
+    };
+    let base = concat!(env!("CARGO_MANIFEST_DIR"), "/../.y9000k-acpi-hybrid/acpi");
+    let entries = match std::fs::read_dir(base) {
+        Ok(e) => e,
+        Err(_) => return, // local untracked corpus; skip elsewhere
+    };
+    let mut files: Vec<_> = entries
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
+            n.ends_with(".aml") && (n.starts_with("dsdt") || n.starts_with("ssdt"))
+        })
+        .collect();
+    files.sort();
+    let load = || -> Vec<TableScan> {
+        files
+            .iter()
+            .map(|f| TableScan::new(std::fs::read(f).expect("read aml")).expect("table ok"))
+            .collect()
+    };
+
+    let mut tables = load();
+    let anchors = acpi_scan_core::find_anchors(&tables, 1);
+    assert!(anchors.strong);
+    let (targets, _) = classify(&mut tables, 1);
+    assert_eq!(targets.len(), 3);
+    let conflicts = explicit_conflict_targets(&tables, &anchors.strong_paths, &targets)
+        .expect("explicit conflict scan");
+    let got: Vec<String> = conflicts.iter().map(|p| p.join(".")).collect();
+    assert_eq!(
+        got,
+        vec![
+            "_SB_.PC00.PEG1.PXP_._OFF",
+            "_SB_.PC00.PEG1.POFF",
+            "_SB_.PC00.GC6I"
+        ],
+        "Y9000K explicit _EJ0 path must cross all three rail-cut targets"
+    );
+
+    // Scan S0 report: call graph edges + explicit crossing + WARN line.
+    let graph = explicit_graph(&tables, &anchors.strong_paths).expect("explicit graph");
+    let target_paths: Vec<Vec<String>> = targets
+        .iter()
+        .map(|t| tables[t.table].method_path_at(t.op_off).unwrap())
+        .collect();
+    let lines = explicit_report_lines(&graph, &target_paths);
+    let joined = lines.join("\n");
+    for want in [
+        "EXPLICIT EDGE \\_SB_.PC00.PEG1.PEGP._EJ0 -> \\_SB_.PC00.PEG1.PXP_._OFF target=true",
+        "EXPLICIT EDGE \\_SB_.PC00.PEG1.PXP_._OFF -> \\_SB_.PC00.PEG1.POFF target=true",
+        "EXPLICIT CHECK target \\_SB_.PC00.PEG1.PXP_._OFF crossed=true",
+        "EXPLICIT CHECK target \\_SB_.PC00.PEG1.POFF crossed=true",
+        "EXPLICIT RESULT: conflict - explicit _EJ* path crosses 3 rail-cut target(s)",
+    ] {
+        assert!(joined.contains(want), "missing {want:?} in report lines:\n{joined}");
+    }
+    assert!(
+        lines.iter().any(|l| l.starts_with("WARN HOTSWITCH:")),
+        "missing WARN line: {lines:?}"
+    );
+
+    // Caller annotation: PXP_._OFF has one explicit caller (_EJ0) and
+    // an ambient caller (_PS3).
+    let pxp = targets.iter().find(|t| t.name == "_OFF").expect("PXP_._OFF");
+    let pxp_path = tables[pxp.table].method_path_at(pxp.op_off).unwrap();
+    let callers = target_callers(&tables, &pxp_path, &graph.reachable).expect("callers");
+    assert!(
+        callers.iter().any(|(p, ex)| p.last().map(|s| s.as_str()) == Some("_EJ0") && *ex),
+        "callers: {callers:?}"
+    );
+    assert!(
+        callers.iter().any(|(p, ex)| p.last().map(|s| s.as_str()) == Some("_PS3") && !*ex),
+        "callers: {callers:?}"
+    );
+
+    // Default full_nop all-tier plan emits the hot-switch warning.
+    let mut tables = load();
+    let plan = plan_auto_with_mode(&mut tables, 1, PlanMode::All);
+    assert!(plan.refusal.is_none(), "refusal: {:?}", plan.refusal);
+    let w = plan.warnings.join(" ");
+    assert!(
+        w.contains("HOTSWITCH")
+            && w.contains("hot-switch to iGPU")
+            && w.contains("PXP_._OFF")
+            && w.contains("POFF")
+            && w.contains("GC6I"),
+        "warnings: {:?}",
+        plan.warnings
+    );
+
+    // D3-only tier warns about its selected D3/rail-cut targets, not GC6I.
+    let mut tables = load();
+    let d3 = plan_auto_with_mode(&mut tables, 1, PlanMode::D3);
+    assert!(d3.refusal.is_none(), "refusal: {:?}", d3.refusal);
+    let wd3 = d3.warnings.join(" ");
+    assert!(
+        wd3.contains("HOTSWITCH")
+            && wd3.contains("PXP_._OFF")
+            && wd3.contains("POFF")
+            && !wd3.contains("GC6I"),
+        "d3 warnings: {:?}",
+        d3.warnings
+    );
+
+    // arm_seg auto preserves the explicit _EJ* closure -> no conflict warning.
+    let mut tables = load();
+    let seg = plan_auto_with_method(&mut tables, 1, PlanMode::All, PatchMethod::ArmSeg, &[]);
+    assert!(seg.refusal.is_none(), "refusal: {:?}", seg.refusal);
+    assert!(
+        !seg.warnings.iter().any(|w| w.contains("HOTSWITCH")),
+        "arm_seg auto must preserve explicit path without warning: {:?}",
+        seg.warnings
+    );
+
+    // Developer-pinned ambient callers only -> also no warning.
+    let list = [
+        String::from("_PS3"),
+        String::from("VDOF"),
+        String::from("NVJT"),
+    ];
+    let seg_list = plan_auto_with_method(&mut tables, 1, PlanMode::All, PatchMethod::ArmSeg, &list);
+    assert!(seg_list.refusal.is_none(), "refusal: {:?}", seg_list.refusal);
+    assert!(
+        !seg_list.warnings.iter().any(|w| w.contains("HOTSWITCH")),
+        "ambient-only caller list must not cut explicit path: {:?}",
+        seg_list.warnings
+    );
+}
+
+#[test]
+fn warning_arm_g614jv_does_not_flag_explicit_bypass() {
+    use acpi_auto_core::{
+        explicit_conflict_paths, explicit_graph, explicit_report_lines,
+    };
+    let base = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../docs/evidence/ad107-28e0-hotswitch-acpi-1215/raw"
+    );
+    let mut files: Vec<_> = std::fs::read_dir(base)
+        .expect("tracked G614JV raw dump")
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            let n = p.file_name().unwrap().to_string_lossy().to_lowercase();
+            n.ends_with(".dat") && (n.starts_with("dsdt") || n.starts_with("ssdt"))
+        })
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), 19);
+    let tables: Vec<TableScan> = files
+        .iter()
+        .map(|f| TableScan::new(std::fs::read(f).expect("read dat")).expect("table ok"))
+        .collect();
+    let anchors = acpi_scan_core::find_anchors(&tables, 1);
+    assert!(anchors.strong, "G614JV strong anchor");
+    let graph = explicit_graph(&tables, &anchors.strong_paths)
+        .expect("G614JV explicit call-graph");
+    let names: Vec<String> = graph.reachable.iter().map(|p| p.join(".")).collect();
+    assert!(
+        names.iter().any(|n| n == "_SB_.PC00.PEG1.PEGP._EJ0"),
+        "explicit: {names:?}"
+    );
+    assert!(
+        names.iter().any(|n| n == "_SB_.PC00.PEG1.POFF"),
+        "G614JV _EJ0 must call PEG1.POFF directly: {names:?}"
+    );
+    // Target paths from the pre-patch scan report (`RplSBTbt`
+    // PXP_._OFF + `Opt2Tabl` GC6I): neither is on the explicit path.
+    assert!(
+        !names.iter().any(|n| n == "_SB_.PC00.PEG1.PXP_._OFF"),
+        "G614JV explicit path must bypass PXP_._OFF: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n == "_SB_.PC00.PEG1.PEGP.GC6I"),
+        "G614JV explicit path must bypass GC6I: {names:?}"
+    );
+    let target_paths = vec![
+        vec![
+            String::from("_SB_"),
+            String::from("PC00"),
+            String::from("PEG1"),
+            String::from("PXP_"),
+            String::from("_OFF"),
+        ],
+        vec![
+            String::from("_SB_"),
+            String::from("PC00"),
+            String::from("PEG1"),
+            String::from("PEGP"),
+            String::from("GC6I"),
+        ],
+    ];
+    let conflicts = explicit_conflict_paths(&tables, &anchors.strong_paths, &target_paths)
+        .expect("G614JV conflict scan");
+    assert!(
+        conflicts.is_empty(),
+        "G614JV must NOT emit hot-switch warning; conflicts={conflicts:?}"
+    );
+
+    // Scan S0 report: _EJ0 -> PEG1.POFF direct bypass, no WARN line.
+    let lines = explicit_report_lines(&graph, &target_paths);
+    let joined = lines.join("\n");
+    assert!(
+        joined.contains(
+            "EXPLICIT EDGE \\_SB_.PC00.PEG1.PEGP._EJ0 -> \\_SB_.PC00.PEG1.POFF target=false"
+        ),
+        "missing direct _EJ0 -> PEG1.POFF edge: {joined}"
+    );
+    assert!(
+        joined.contains(
+            "EXPLICIT CHECK target \\_SB_.PC00.PEG1.PXP_._OFF crossed=false"
+        ),
+        "missing PXP_._OFF bypass check: {joined}"
+    );
+    assert!(
+        joined.contains("EXPLICIT RESULT: no conflict - explicit _EJ* path bypasses rail-cut target(s)"),
+        "missing bypass result: {joined}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.starts_with("WARN ")),
+        "G614JV must not emit WARN: {lines:?}"
+    );
+}

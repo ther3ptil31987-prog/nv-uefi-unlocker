@@ -303,7 +303,6 @@ pub enum FlagArm {
     EbsWatch,
     EbsSelftest,
     HostProbe,
-    AcpiDump,
     GopNoReorder,
     RebarGop,
     RebarThenTx,
@@ -326,7 +325,6 @@ impl FlagArm {
             Self::EbsWatch => "\\tx-ebs-watch.txt",
             Self::EbsSelftest => "\\tx-ebs-selftest.txt",
             Self::HostProbe => "\\tx-host-probe.txt",
-            Self::AcpiDump => "\\tx-acpi-dump.txt",
             Self::GopNoReorder => "\\tx-gop-no-reorder.txt",
             Self::RebarGop => "\\tx-rebar-gop.txt",
             Self::RebarThenTx => "\\tx-rebar-then-tx.txt",
@@ -349,7 +347,6 @@ impl FlagArm {
             Self::EbsWatch => r.ebs_watch,
             Self::EbsSelftest => r.ebs_selftest,
             Self::HostProbe => r.host_probe,
-            Self::AcpiDump => r.acpi_dump,
             Self::GopNoReorder => r.gop_no_reorder,
             Self::RebarGop => r.rebar_gop,
             Self::RebarThenTx => r.rebar_then_tx,
@@ -371,15 +368,27 @@ pub fn flag(arm: FlagArm) -> bool {
     ini().is_some_and(|r| arm.from_ini(r)) || probe(arm.marker())
 }
 
-/// Stage A ReBAR fit mode: `rebar_fit = enforce` in `\tx.ini`, or the
-/// legacy marker `\tx-rebar-fit-enforce.txt`. The ini-only `log` value
-/// (and the absence of both) keeps the historical requested pair.
-/// Consumed only by the gated rebar arm (diag); the default binary has no
-/// rebar path to guard.
+/// Stage B expansion tier (`rebar_expand = true`, ini-only by design):
+/// beyond in-window placement, allow REPROGRAMMING the parent root
+/// port's prefetchable window within a validated host-decode ceiling.
+/// No marker-file fast path - the bridge write is a bigger surface than
+/// the `\tx-rebar-place.txt` move tier.
 #[cfg(feature = "diag")]
-pub fn rebar_fit_enforce() -> bool {
-    ini().is_some_and(|r| matches!(r.rebar_fit, Some(txini::RebarFit::Enforce)))
-        || probe("\\tx-rebar-fit-enforce.txt")
+pub fn rebar_expand() -> bool {
+    ini().is_some_and(|r| r.rebar_expand)
+}
+
+/// Operator-asserted Stage B ceiling pool (`rebar_place_at =
+/// <base>/<len>`; each side `0x` hex bytes or `<n>GB`/`<n>MB`, ini-only):
+/// the host-decode window the expansion
+/// may grow into, pinned from field-proven evidence
+/// (`ssdiag --platform-window`) because the EFI-readable root-bridge
+/// descriptors are allocations, not capacity (Z170-A 289 MiB lesson).
+/// Setting it implies the place+expand arms. Asserting a window the
+/// hardware does not decode places BAR1 into a black hole.
+#[cfg(feature = "diag")]
+pub fn rebar_place_at() -> Option<(u64, u64)> {
+    ini().and_then(|r| r.rebar_place_at)
 }
 
 /// The effective WPR-geometry decision, folded with the family: small-WPR
@@ -471,6 +480,22 @@ pub fn acpi_patch_tier() -> Option<crate::acpi_patch_core::ArmMode> {
             txini::AcpiTier::Gc6 => crate::acpi_patch_core::ArmMode::Gc6,
         })
     })
+}
+
+/// Descriptor-free (`all`/`d3`/`gc6`) patch strategy and optional
+/// developer-pinned caller list. Absent key = `FullNop` (whole-method
+/// Return(0)+NoOp) with no list; `arm_seg` with no list selects automatic
+/// call-graph ambient-caller edge patching.
+pub fn acpi_patch_method() -> (crate::acpi_auto_core::PatchMethod, Vec<String>) {
+    ini()
+        .map(|r| {
+            let method = match r.acpi_patch_method {
+                txini::AcpiPatchMethod::FullNop => crate::acpi_auto_core::PatchMethod::FullNop,
+                txini::AcpiPatchMethod::ArmSeg => crate::acpi_auto_core::PatchMethod::ArmSeg,
+            };
+            (method, r.arm_seg.clone())
+        })
+        .unwrap_or((crate::acpi_auto_core::PatchMethod::FullNop, Vec::new()))
 }
 
 /// `tx-native-gop.txt` names a volume file; the ini key carries that name

@@ -1,3 +1,21 @@
+//! ssdiag v0.8.30 (2026-12-16): inventory quantity values are colored
+//! (memory capacity/speed, core/thread counts, disk capacity, partition
+//! start/size/free) while model/version identifiers stay plain.
+//! ssdiag v0.8.29 (2026-12-16): USB4 Start values are colored too (Boot/
+//! System/Automatic/Manual yellow, Disabled red) - the numbers were the last
+//! plain tokens in the USB4 block.
+//! ssdiag v0.8.28 (2026-12-16): semantic coloring extends to the config-space
+//! ReBAR / link-cap / XVE-reset lines and the entire --inventory block (bold
+//! cyan KEY prefixes, cyan values/addresses, green/yellow/red verdicts; plain
+//! output on pipes/NO_COLOR stays byte-identical).
+//! ssdiag v0.8.27 (2026-12-16): semantic coloring for the USB4, POWER and
+//! PLATFORM blocks (block tags bold cyan; green good / yellow caution / red
+//! risk; addresses/ranges cyan, badf-style hex yellow/cyan). Plain output on
+//! pipes/NO_COLOR is byte-identical to v0.8.26.
+//! ssdiag v0.8.26 (2026-12-16): read-only CM_POWER_DATA readout in the
+//! POWER block / --inventory: the same blob Device Manager shows as
+//! "Power data" (capabilities bitmask + S0..S5 -> D0..D3 mapping), e.g.
+//! S3->D3 / S4->D3 on the desktop dGPU.
 //! ssdiag v0.8.23 (2026-12-03): GA10x fuse/array coverage derived from the
 //! 90hx-vfi MIT bench artifacts, implemented clean-room (the leaked vendor
 //! register header and its JSON derivatives were not used). Read-only additions:
@@ -630,6 +648,8 @@ mod cm {
     pub const CM_DRP_LOCATION_INFORMATION: u32 = 0x0000_000E;
     pub const CM_DRP_BUSNUMBER: u32 = 0x0000_0016;
     pub const CM_DRP_ADDRESS: u32 = 0x0000_001D;
+    // CM_POWER_DATA REG_BINARY property (Device Manager "Power data").
+    pub const CM_DRP_DEVICE_POWER_DATA: u32 = 0x0000_001F;
 
     #[link(name = "cfgmgr32")]
     extern "system" {
@@ -844,19 +864,21 @@ fn preflight() {
     let secure_boot = hklm_dword(SECUREBOOT_STATE, "UEFISecureBootEnabled");
     let vbs = vbs_status();
     let securelaunch = securelaunch_provisioned();
-    println!("PLATFORM: vulnerable-driver blocklist = {}", gate_word_c(blocklist));
-    println!("PLATFORM: core isolation (HVCI)       = {}", gate_word_c(hvci));
+    println!("{} vulnerable-driver blocklist = {}", tag("PLATFORM:"), gate_word_c(blocklist));
+    println!("{} core isolation (HVCI)       = {}", tag("PLATFORM:"), gate_word_c(hvci));
     match hvci_runtime() {
         Some(true) => println!(
-            "PLATFORM: HVCI runtime (CodeIntegrity) = {} - code-integrity gates are up;\n     on its own this does NOT refuse the probe (field: #188/#204/#218 all ran\n     with HVCI on) - the hard ECAM gate is the Secure Launch tier below",
+            "{} HVCI runtime (CodeIntegrity) = {} - code-integrity gates are up;\n     on its own this does NOT refuse the probe (field: #188/#204/#218 all ran\n     with HVCI on) - the hard ECAM gate is the Secure Launch tier below",
+            tag("PLATFORM:"),
             red("RUNNING")
         ),
-        Some(false) => println!("PLATFORM: HVCI runtime (CodeIntegrity) = {}", green("clear")),
-        None => println!("PLATFORM: HVCI runtime (CodeIntegrity) = {}", yellow("unknown (query refused)")),
+        Some(false) => println!("{} HVCI runtime (CodeIntegrity) = {}", tag("PLATFORM:"), green("clear")),
+        None => println!("{} HVCI runtime (CodeIntegrity) = {}", tag("PLATFORM:"), yellow("unknown (query refused)")),
     }
-    println!("PLATFORM: Secure Boot                 = {}", gate_word_c(secure_boot));
+    println!("{} Secure Boot                 = {}", tag("PLATFORM:"), gate_word_c(secure_boot));
     println!(
-        "PLATFORM: VBS status (kernel readback)  = {}",
+        "{} VBS status (kernel readback)  = {}",
+        tag("PLATFORM:"),
         match vbs {
             Some(2) => red("RUNNING"),
             Some(1) => yellow("configured, not running"),
@@ -865,7 +887,8 @@ fn preflight() {
         }
     );
     println!(
-        "PLATFORM: Secure Launch (SystemGuard)   = {}",
+        "{} Secure Launch (SystemGuard)   = {}",
+        tag("PLATFORM:"),
         match securelaunch {
             Some(true) => red("PROVISIONED"),
             Some(false) => green("explicitly disabled"),
@@ -873,7 +896,8 @@ fn preflight() {
         }
     );
     println!(
-        "PLATFORM: SDEV table (ACPI)             = {}",
+        "{} SDEV table (ACPI)             = {}",
+        tag("PLATFORM:"),
         match sdev_present() {
             Some(true) => red("PRESENT - the documented secure-PCI trigger half"),
             Some(false) => green("absent"),
@@ -882,8 +906,9 @@ fn preflight() {
     );
     if secure_pci_armed() {
         println!(
-            "{}",
-            yellow("PLATFORM: the \"secure PCI\" tier is armed (SDEV table + VBS RUNNING, per the docs).")
+            "{} {}",
+            tag("PLATFORM:"),
+            yellow("the \"secure PCI\" tier is armed (SDEV table + VBS RUNNING, per the docs).")
         );
         println!("  In this tier a raw config-space read is NOT a denied map (win32 5): the");
         println!("  secure kernel blocks unsupported access (MCFG mapping named explicitly),");
@@ -895,8 +920,9 @@ fn preflight() {
         println!("  Security) - a Windows reinstall does not remove the SDEV table.");
     } else if vbs.is_none() && sdev_present() == Some(true) {
         println!(
-            "{}",
-            yellow("PLATFORM: SDEV table PRESENT + VBS state unverifiable - refusing fail-closed.")
+            "{} {}",
+            tag("PLATFORM:"),
+            yellow("SDEV table PRESENT + VBS state unverifiable - refusing fail-closed.")
         );
         println!("  The registry VBS status is absent on some VBS-RUNNING machines (#244), so");
         println!("  \"absent\" cannot be read as \"off\": with the SDEV table live, a raw");
@@ -906,8 +932,9 @@ fn preflight() {
     }
     if secure_boot == Some(1) {
         println!(
-            "{}",
-            yellow("PLATFORM: Secure Boot is ON - the pinned pmxdrv.sys may not load here.")
+            "{} {}",
+            tag("PLATFORM:"),
+            yellow("Secure Boot is ON - the pinned pmxdrv.sys may not load here.")
         );
         println!("  It is cross-signed (Intel/COMODO, no Microsoft root, signing cert issued");
         println!("  after the 2015-07-29 cutoff), which fits none of the DSE carve-outs - but");
@@ -917,14 +944,15 @@ fn preflight() {
     }
     if blocklist == Some(1) || hvci == Some(1) {
         println!(
-            "{}",
-            yellow("PLATFORM: blocklist/HVCI gate is ON, but that alone refuses nothing here.")
+            "{} {}",
+            tag("PLATFORM:"),
+            yellow("blocklist/HVCI gate is ON, but that alone refuses nothing here.")
         );
         println!("  The pinned pmxdrv hash is NOT on the current Microsoft blocklist (checked");
         println!("  2026-11 against the OS-delivered and downloadable policies); it loads or");
         println!("  fails on the signature gate above, not on this one.");
     }
-    println!("NOTE: a signed kernel driver is installed for the duration of the probe; SCM logs");
+    println!("{} a signed kernel driver is installed for the duration of the probe; SCM logs", tag("NOTE:"));
     println!("      a driver install (event 7045) and managed/EDR machines may alert on it.");
     usb4_config();
 }
@@ -943,43 +971,55 @@ fn usb4_config() {
     let dev = hklm_dword(&format!("{SVC}Usb4DeviceRouter"), "Start");
     // a service that never existed (pure TB3 controller, non-Microsoft CM)
     if host.is_none() && dev.is_none() {
-        println!("USB4: neither Usb4HostRouter nor Usb4DeviceRouter is installed here");
+        println!("{} neither Usb4HostRouter nor Usb4DeviceRouter is installed here", tag("USB4:"));
         return;
     }
     let word = |v: Option<u32>| match v {
-        Some(0) => "0 (Boot)".to_string(),
-        Some(1) => "1 (System)".to_string(),
-        Some(2) => "2 (Automatic)".to_string(),
-        Some(3) => "3 (Manual)".to_string(),
+        Some(0) => yellow("0 (Boot)").to_string(),
+        Some(1) => yellow("1 (System)").to_string(),
+        Some(2) => yellow("2 (Automatic)").to_string(),
+        Some(3) => yellow("3 (Manual)").to_string(),
         Some(4) => red("4 (Disabled)").to_string(),
-        Some(n) => format!("{n} (unknown)"),
-        None => "absent".to_string(),
+        Some(n) => yellow(&format!("{n} (unknown)")),
+        None => yellow("absent").to_string(),
     };
-    println!("USB4: Usb4HostRouter Start = {}", word(host));
-    println!("USB4: Usb4DeviceRouter Start = {}", word(dev));
+    println!("{} Usb4HostRouter Start = {}", tag("USB4:"), word(host));
+    println!("{} Usb4DeviceRouter Start = {}", tag("USB4:"), word(dev));
     // instance IDs make the router silicon visible (ASMedia/Intel; #54 had both)
     if let Ok(ids) = enum_filtered("USB4") {
         if ids.is_empty() {
-            println!("USB4: no USB4 devnodes enumerated");
+            println!("{} no USB4 devnodes enumerated", tag("USB4:"));
         }
         for id in ids.iter().take(6) {
-            println!("USB4: node {id}");
+            println!("{} node {}", tag("USB4:"), paint("36", id));
         }
     }
     match (host, dev) {
         (_, Some(4)) if host != Some(4) => println!(
-            "USB4: device-router driver DISABLED - the takeover reset is suppressed; expect the unlock to survive the handoff"
+            "{} {}",
+            tag("USB4:"),
+            green("device-router driver DISABLED - the takeover reset is suppressed; expect the unlock to survive the handoff")
         ),
         (Some(4), Some(4)) => println!(
-            "USB4: both routers disabled - the takeover is suppressed, but the tunnel may not come up at all"
+            "{} {}",
+            tag("USB4:"),
+            yellow("both routers disabled - the takeover is suppressed, but the tunnel may not come up at all")
         ),
         (Some(4), _) => println!(
-            "USB4: host router disabled only - the device router cannot bind; the tunnel may not come up"
+            "{} {}",
+            tag("USB4:"),
+            yellow("host router disabled only - the device router cannot bind; the tunnel may not come up")
         ),
         (_, Some(2) | Some(3) | Some(0) | Some(1)) => println!(
-            "USB4: device-router driver ENABLED - the takeover will reset the tunnel at bind; a cleared canary is expected"
+            "{} {}",
+            tag("USB4:"),
+            red("device-router driver ENABLED - the takeover will reset the tunnel at bind; a cleared canary is expected")
         ),
-        _ => println!("USB4: device-router Start unreadable - treat as unknown"),
+        _ => println!(
+            "{} {}",
+            tag("USB4:"),
+            yellow("device-router Start unreadable - treat as unknown")
+        ),
     }
 }
 
@@ -1115,9 +1155,18 @@ struct CardDriver {
 /// which is the unlock-retaining shape.
 fn rtd3_verdict(v: Option<u32>) -> String {
     match v {
-        Some(0) => "0 (suppressed) - the driver will not park this card; the unlock-retaining shape (#254/#266)".to_string(),
-        Some(n) => format!("{n} - the driver may initiate runtime D3; a cleared canary after the handoff is the expected rail-off signature"),
-        None => "absent (driver default: runtime D3 allowed) - a cleared canary pairs with this line; fix = FAQ #relock-winrtd3 / tools/disable-rtd3.ps1".to_string(),
+        Some(0) => format!(
+            "{} - the driver will not park this card; the unlock-retaining shape (#254/#266)",
+            green("0 (suppressed)")
+        ),
+        Some(n) => format!(
+            "{} - the driver may initiate runtime D3; a cleared canary after the handoff is the expected rail-off signature",
+            yellow(&n.to_string())
+        ),
+        None => format!(
+            "{} - a cleared canary pairs with this line; fix = FAQ #relock-winrtd3 / tools/disable-rtd3.ps1",
+            yellow("absent (driver default: runtime D3 allowed)")
+        ),
     }
 }
 
@@ -1774,7 +1823,11 @@ fn disk_report() -> Vec<String> {
     for (n, name, bytes) in &disks {
         out.push(format!(
             "DISK: #{n} {name} - {}",
-            if *bytes > 0 { fmt_size(*bytes) } else { "size unknown".into() }
+            if *bytes > 0 {
+                yellow(&fmt_size(*bytes))
+            } else {
+                yellow("size unknown")
+            }
         ));
     }
     vols.sort_by_key(|(d, o, _, _, _, _, _)| (*d, *o));
@@ -1783,14 +1836,18 @@ fn disk_report() -> Vec<String> {
         let fs_s = if fs.is_empty() { "?" } else { fs };
         let mut line = format!(
             "PART: disk {d} @ {} size {} {letter} {fs_s}",
-            fmt_size(*soff as u64),
-            fmt_size(*slen)
+            yellow(&fmt_size(*soff as u64)),
+            yellow(&fmt_size(*slen))
         );
         if !label.is_empty() {
             line.push_str(&format!(" \"{label}\""));
         }
         if let Some((free, total)) = sizes {
-            line.push_str(&format!(" free {} / {}", fmt_size(*free), fmt_size(*total)));
+            line.push_str(&format!(
+                " free {} / {}",
+                yellow(&fmt_size(*free)),
+                yellow(&fmt_size(*total))
+            ));
         }
         out.push(line);
     }
@@ -1842,8 +1899,11 @@ struct InventorySummary {
 /// what tools/collect_compat.py ingests) and return the advisory inputs.
 fn inventory_header(gpus: &[Gpu], skipped: &[String]) -> InventorySummary {
     println!(
-        "===== ssdiag inventory v{} (read-only; no admin, no driver) =====",
-        env!("CARGO_PKG_VERSION")
+        "{}",
+        tag(&format!(
+            "===== ssdiag inventory v{} (read-only; no admin, no driver) =====",
+            env!("CARGO_PKG_VERSION")
+        ))
     );
     // ProductName stays "Windows 10 ..." on many Win11 installs, so the major
     // is derived from the build number (>= 22000 = 11) and shown with
@@ -1870,11 +1930,17 @@ fn inventory_header(gpus: &[Gpu], skipped: &[String]) -> InventorySummary {
         }
         None => "unknown".into(),
     };
-    println!("OS:      {os_line}");
+    println!("{}", inv_line(&format!("OS:      {os_line}")));
     let cpu = hklm_string(CPU0_KEY, "ProcessorNameString").unwrap_or_else(|| "unknown".into());
     match cpu_topology() {
-        Some(t) => println!("CPU:     {cpu} ({t})"),
-        None => println!("CPU:     {cpu}"),
+        Some(t) => {
+            let t_c = match t.split_once(", ") {
+                Some((ids, counts)) => format!("{ids}, {}", yellow(counts)),
+                None => yellow(&t),
+            };
+            println!("{}", inv_line(&format!("CPU:     {cpu} ({t_c})")));
+        }
+        None => println!("{}", inv_line(&format!("CPU:     {cpu}"))),
     }
     let sys_man = hklm_string(SMBIOS_BIOS_KEY, "SystemManufacturer").unwrap_or_default();
     let sys_prod = hklm_string(SMBIOS_BIOS_KEY, "SystemProductName").unwrap_or_default();
@@ -1887,28 +1953,48 @@ fn inventory_header(gpus: &[Gpu], skipped: &[String]) -> InventorySummary {
     } else {
         "unknown".to_string()
     };
-    println!("BOARD:   {}", board.trim());
+    println!("{}", inv_line(&format!("BOARD:   {}", board.trim())));
     let bios_v = hklm_string(SMBIOS_BIOS_KEY, "BIOSVersion").unwrap_or_else(|| "unknown".into());
     match hklm_string(SMBIOS_BIOS_KEY, "BIOSReleaseDate") {
-        Some(d) => println!("BIOS:    {bios_v} ({d})"),
-        None => println!("BIOS:    {bios_v}"),
+        Some(d) => println!("{}", inv_line(&format!("BIOS:    {bios_v} ({d})"))),
+        None => println!("{}", inv_line(&format!("BIOS:    {bios_v}"))),
     }
     let (chassis, ctype) = chassis_class().unwrap_or(("unknown", 0));
-    println!("CHASSIS: {chassis} (SMBIOS chassis type {ctype})");
+    println!("{}", inv_line(&format!("CHASSIS: {chassis} (SMBIOS chassis type {ctype})")));
 
     // v0.7.1: memory, disks/partitions, other PCI devices
     let total = physical_total_mib();
     let (slots, slot_lines) = ram_summary();
-    let slots_s = slots.map(|s| format!(", {s} SMBIOS slots")).unwrap_or_default();
+    let slots_s = slots
+        .map(|s| format!(", {} SMBIOS slots", yellow(&s.to_string())))
+        .unwrap_or_default();
     match total {
-        Some(mib) => println!("RAM: {mib} MiB physical{slots_s}"),
-        None => println!("RAM: unknown (GlobalMemoryStatusEx refused){slots_s}"),
+        Some(mib) => println!(
+            "{}",
+            inv_line(&format!(
+                "RAM: {} physical{slots_s}",
+                yellow(&format!("{mib} MiB"))
+            ))
+        ),
+        None => println!(
+            "{}",
+            inv_line(&format!(
+                "RAM: {} (GlobalMemoryStatusEx refused){slots_s}",
+                yellow("unknown")
+            ))
+        ),
     }
     for l in &slot_lines {
-        println!("{l}");
+        println!("{}", inv_line(&ram_slot_c(l)));
     }
     if slot_lines.is_empty() {
-        println!("RAM SLOT: none decoded (SMBIOS Type 17 absent or unreadable)");
+        println!(
+            "{}",
+            inv_line(&format!(
+                "RAM SLOT: {}",
+                yellow("none decoded (SMBIOS Type 17 absent or unreadable)")
+            ))
+        );
     }
     // Under-report honesty note (DDR5 gap): when every populated slot's
     // decoded capacity totals far below the OS-visible physical total, the
@@ -1922,16 +2008,20 @@ fn inventory_header(gpus: &[Gpu], skipped: &[String]) -> InventorySummary {
             .sum();
         if slot_total > 0 && slot_total as u64 * 4 < mib as u64 {
             println!(
-                "RAM NOTE: SMBIOS slots total {slot_total} MiB but OS reports {mib} MiB - \
-                 firmware under-reports slot capacity; trust the OS total"
+                "{} {}",
+                tag("RAM NOTE:"),
+                yellow(&format!(
+                    "SMBIOS slots total {slot_total} MiB but OS reports {mib} MiB - \
+                     firmware under-reports slot capacity; trust the OS total"
+                ))
             );
         }
     }
     for l in disk_report() {
-        println!("{l}");
+        println!("{}", inv_line(&l));
     }
     for l in pci_lines() {
-        println!("{l}");
+        println!("{}", inv_line(&l));
     }
 
     // nvapi VBIOS strings keyed by PCI bus number (handles are opaque)
@@ -1942,18 +2032,22 @@ fn inventory_header(gpus: &[Gpu], skipped: &[String]) -> InventorySummary {
     // or disabled (GPU removed for RMA, hybrid/headless box, VM).
     if gpus.is_empty() {
         println!(
-            "GPU:     none - no NVIDIA display adapter with a memory range ({} skipped VEN_10DE devnode(s))",
-            skipped.len()
+            "{}",
+            inv_line(&format!(
+                "GPU:     {} - no NVIDIA display adapter with a memory range ({} skipped VEN_10DE devnode(s))",
+                yellow("none"),
+                skipped.len()
+            ))
         );
         for line in skipped {
-            println!("GPU SKIPPED: {line}");
+            println!("{}", inv_line(&format!("GPU SKIPPED: {line}")));
         }
     }
 
     for (i, g) in gpus.iter().enumerate() {
         let n = i + 1;
         let desc = cm_string(g.devinst, cm::CM_DRP_DEVICEDESC).unwrap_or_else(|| "unknown".into());
-        println!("GPU {n}: {desc}");
+        println!("{}", inv_line(&format!("GPU {n}: {desc}")));
         let devid = dev_id_from(&g.id);
         let mut pci_line = match devid {
             Some(d) => format!("10de:{d:04x}"),
@@ -1965,7 +2059,7 @@ fn inventory_header(gpus: &[Gpu], skipped: &[String]) -> InventorySummary {
         if let Some((b, d, f)) = g.bdf {
             pci_line.push_str(&format!(" BDF {b:02x}:{d:02x}.{f}"));
         }
-        println!("GPU {n} PCI: {pci_line}");
+        println!("{}", inv_line(&format!("GPU {n} PCI: {pci_line}")));
         if let Some(d) = devid {
             let (fam, in_scope) = family_verdict_by_devid(d);
             let verdict = if in_scope {
@@ -1973,7 +2067,7 @@ fn inventory_header(gpus: &[Gpu], skipped: &[String]) -> InventorySummary {
             } else {
                 red("OUT-OF-SCOPE")
             };
-            println!("GPU {n} family: {fam} - {verdict}");
+            println!("{}", inv_line(&format!("GPU {n} family: {fam} - {verdict}")));
         }
         // VBIOS via nvapi bus match; unavailable without the NVIDIA driver
         let vbios = g
@@ -1986,8 +2080,14 @@ fn inventory_header(gpus: &[Gpu], skipped: &[String]) -> InventorySummary {
                     .map(|c| c.vbios.clone())
             });
         match vbios {
-            Some(v) => println!("GPU {n} VBIOS: {v} (nvapi)"),
-            None => println!("GPU {n} VBIOS: unknown (nvapi unavailable or no bus match)"),
+            Some(v) => println!("{}", inv_line(&format!("GPU {n} VBIOS: {v} (nvapi)"))),
+            None => println!(
+                "{}",
+                inv_line(&format!(
+                    "GPU {n} VBIOS: {} (nvapi unavailable or no bus match)",
+                    yellow("unknown")
+                ))
+            ),
         }
         if let Some(cd) = card_driver(&g.id, g.devinst) {
             let mkt = marketing_driver_version(&cd.version)
@@ -1997,17 +2097,44 @@ fn inventory_header(gpus: &[Gpu], skipped: &[String]) -> InventorySummary {
             let gsp = match cd.gsp {
                 Some(1) => "EnableGpuFirmware = 1 (GSP firmware mode)".to_string(),
                 Some(_) => red("EnableGpuFirmware = 0 (LEGACY mode)"),
-                None => "EnableGpuFirmware unset (LEGACY mode)".to_string(),
+                None => yellow("EnableGpuFirmware unset (LEGACY mode)").to_string(),
             };
-            println!("GPU {n} driver: {}{mkt}{date}; {gsp}", cd.version);
-            println!("GPU {n} RTD3: EnableRuntimePowerManagement = {}", rtd3_verdict(cd.rtd3));
+            println!("{}", inv_line(&format!("GPU {n} driver: {}{mkt}{date}; {gsp}", cd.version)));
+            println!(
+                "{}",
+                inv_line(&format!(
+                    "GPU {n} RTD3: EnableRuntimePowerManagement = {}",
+                    rtd3_verdict(cd.rtd3)
+                ))
+            );
         } else {
             println!(
-                "GPU {n} driver: no bound NVIDIA class key (driver not installed / never started this boot?)"
+                "{}",
+                inv_line(&format!(
+                    "GPU {n} driver: {}",
+                    yellow("no bound NVIDIA class key (driver not installed / never started this boot?)")
+                ))
             );
         }
+        match read_cm_power_data(g.devinst) {
+            Some(pd) => println!(
+                "{}",
+                inv_line(&format!(
+                    "GPU {n} power mapping: {}; caps={}",
+                    pd_mapping_summary(&pd),
+                    hx32(pd.capabilities)
+                ))
+            ),
+            None => println!(
+                "{}",
+                inv_line(&format!(
+                    "GPU {n} power mapping: {}",
+                    yellow("unknown (CM_DRP_DEVICE_POWER_DATA unreadable)")
+                ))
+            ),
+        }
     }
-    println!("===== end inventory =====");
+    println!("{}", tag("===== end inventory ====="));
     InventorySummary {
         secure_boot: hklm_dword(SECUREBOOT_STATE, "UEFISecureBootEnabled"),
         chassis_laptop: chassis.starts_with("laptop"),
@@ -2055,7 +2182,13 @@ fn inventory_advisories(gpus: &[Gpu], inv: &InventorySummary) {
         );
     }
     if !any {
-        println!("ADVISORY: none of the known pre-flight cautions apply");
+        println!(
+            "{}",
+            inv_line(&format!(
+                "ADVISORY: {}",
+                green("none of the known pre-flight cautions apply")
+            ))
+        );
     }
 }
 
@@ -2314,6 +2447,45 @@ fn hxaddr(v: u64) -> String {
     } else {
         format!("{digits:0>pad$}")
     }
+}
+
+/// Block tag (`PLATFORM:`, `USB4:`, `POWER:`): bold cyan when color is on.
+fn tag(s: &str) -> String {
+    paint("1;36", s)
+}
+
+/// Inventory row (`KEY: value`): color the KEY prefix bold cyan, keep the
+/// rest untouched. A no-op when color is off, so plain output stays exact.
+fn inv_line(s: &str) -> String {
+    if !COLOR_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return s.to_string();
+    }
+    if s.starts_with('\x1b') {
+        return s.to_string();
+    }
+    match s.find(':') {
+        Some(pos) => format!("{}{}", tag(&s[..=pos]), &s[pos + 1..]),
+        None => s.to_string(),
+    }
+}
+
+/// Color quantity tokens on a plain `RAM SLOT:` line: the `<n> MiB` capacity
+/// and the `<n> MT/s` configured speed. The slot locator and the vendor/part
+/// string stay plain because they are identifiers, not measurements.
+fn ram_slot_c(line: &str) -> String {
+    if !COLOR_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return line.to_string();
+    }
+    let mut out = line.to_string();
+    for unit in [" MiB", " MT/s"] {
+        if let Some(pos) = out.find(unit) {
+            let start = out[..pos].rfind(' ').map(|i| i + 1).unwrap_or(0);
+            let end = pos + unit.len();
+            let seg = out[start..end].to_string();
+            out.replace_range(start..end, &yellow(&seg));
+        }
+    }
+    out
 }
 
 fn green(s: &str) -> String {
@@ -4153,7 +4325,7 @@ fn rebar_bar1(w: &PhysWindow<'_>) -> Option<(u8, u8, u32)> {
 fn print_platform_window(drv: &dyn Phys, g: &Gpu, occupancy: &[(u64, u64)]) {
     use reswin::crs::Confidence;
     let Some(bdf) = g.bdf else {
-        println!("PLATFORM-WINDOW: no bdf for this devnode - skipped");
+        println!("{} {}", tag("PLATFORM-WINDOW:"), yellow("no bdf for this devnode - skipped"));
         return;
     };
     let (bus, dev, func) = bdf;
@@ -4165,13 +4337,21 @@ fn print_platform_window(drv: &dyn Phys, g: &Gpu, occupancy: &[(u64, u64)]) {
             match rebar_bar1(&w) {
                 Some((cur, top, _mask)) => (base, cur, top),
                 None => {
-                    println!("PLATFORM-WINDOW: no ReBAR 0x15 cap for BAR1 - nothing to size");
+                    println!(
+                        "{} {}",
+                        tag("PLATFORM-WINDOW:"),
+                        yellow("no ReBAR 0x15 cap for BAR1 - nothing to size")
+                    );
                     (base, 0, 0)
                 }
             }
         }
         None => {
-            println!("PLATFORM-WINDOW: target ECAM page unreadable (no MCFG?) - skipped");
+            println!(
+                "{} {}",
+                tag("PLATFORM-WINDOW:"),
+                yellow("target ECAM page unreadable (no MCFG?) - skipped")
+            );
             return;
         }
     };
@@ -4194,15 +4374,18 @@ fn print_platform_window(drv: &dyn Phys, g: &Gpu, occupancy: &[(u64, u64)]) {
         let buses = w.read32(0x18);
         let (sec, sub) = (((buses >> 8) & 0xff) as u8, ((buses >> 16) & 0xff) as u8);
         let (np, pf) = bridge_windows(&w);
+        let range_c = |r: Option<(u64, u64)>| match r {
+            Some((a, b)) => paint("36", &format!("{a:#x}-{b:#x}")),
+            None => String::from("-"),
+        };
         println!(
-            "PLATFORM-BRIDGE: {:02x}:{:02x}.{} covers {sec:02x}-{sub:02x} NP {} PF {}",
+            "{} {:02x}:{:02x}.{} covers {sec:02x}-{sub:02x} NP {} PF {}",
+            tag("PLATFORM-BRIDGE:"),
             pbdf.0,
             pbdf.1,
             pbdf.2,
-            np.map(|(a, b)| format!("{a:#x}-{b:#x}"))
-                .unwrap_or_else(|| "-".into()),
-            pf.map(|(a, b)| format!("{a:#x}-{b:#x}"))
-                .unwrap_or_else(|| "-".into())
+            range_c(np),
+            range_c(pf)
         );
         if let Some((s, e)) = pf {
             if let Some(win) = reswin::map::Window::new(s, e) {
@@ -4220,17 +4403,27 @@ fn print_platform_window(drv: &dyn Phys, g: &Gpu, occupancy: &[(u64, u64)]) {
     }
     if bridges == 0 {
         println!(
-            "PLATFORM-BRIDGE: no PCIe bridge devnode in the parent chain - the DSDT _CRS hint is the only pool source (root-complex attached?)"
+            "{} {}",
+            tag("PLATFORM-BRIDGE:"),
+            yellow("no PCIe bridge devnode in the parent chain - the DSDT _CRS hint is the only pool source (root-complex attached?)")
         );
     }
 
     let (crs_conf, crs_pool) = acpi_crs_hint(bus as u8);
+    let conf_c = match crs_conf {
+        Confidence::High => green("High"),
+        Confidence::Medium => yellow("Medium"),
+        Confidence::Low => red("Low"),
+    };
+    let pool_c = match crs_pool {
+        Some((a, b)) => paint("36", &format!("{a:#x}-{b:#x}")),
+        None => String::from("-"),
+    };
     println!(
-        "PLATFORM-ACPI: DSDT _CRS hint confidence={:?} pool {} - hint only; ECAM bridge windows are authoritative",
-        crs_conf,
-        crs_pool
-            .map(|(a, b)| format!("{a:#x}-{b:#x}"))
-            .unwrap_or_else(|| "-".into())
+        "{} DSDT _CRS hint confidence={} pool {} - hint only; ECAM bridge windows are authoritative",
+        tag("PLATFORM-ACPI:"),
+        conf_c,
+        pool_c
     );
 
     let pools: Vec<reswin::map::Window> = match chain_pf {
@@ -4263,8 +4456,10 @@ fn print_platform_window(drv: &dyn Phys, g: &Gpu, occupancy: &[(u64, u64)]) {
         .filter(|w| pools.iter().any(|p| p.overlaps(w)))
         .count();
     println!(
-        "PLATFORM-OCCUPANCY: {} allocated range(s) enumerated, {inside} inside the pool (target BAR1 excluded)",
-        used.len()
+        "{} {} allocated range(s) enumerated, {} inside the pool (target BAR1 excluded)",
+        tag("PLATFORM-OCCUPANCY:"),
+        yellow(&used.len().to_string()),
+        yellow(&inside.to_string())
     );
 
     // The plan starts from the live control aperture, not the stock cap
@@ -4289,43 +4484,53 @@ fn print_platform_window(drv: &dyn Phys, g: &Gpu, occupancy: &[(u64, u64)]) {
         allow_relocate: false,
     });
     println!(
-        "PLATFORM-WINDOW: GPU {bus:02x}:{dev:02x}.{func} BAR1 base {bar1_base:#x} live aperture {} MiB (size_idx {cur_idx}); stock cap top {} MiB (size_idx {top_idx})",
-        cur_size >> 20,
-        reswin::aperture_from_idx(top_idx) >> 20
+        "{} GPU {bus:02x}:{dev:02x}.{func} BAR1 base {} live aperture {} MiB (size_idx {cur_idx}); stock cap top {} MiB (size_idx {top_idx})",
+        tag("PLATFORM-WINDOW:"),
+        paint("36", &format!("{bar1_base:#x}")),
+        paint("93", &(cur_size >> 20).to_string()),
+        paint("93", &(reswin::aperture_from_idx(top_idx) >> 20).to_string())
     );
+    let fits_c = if plan.fits { green("true") } else { red("false") };
+    let mg_c = if plan.enforceable { green("true") } else { red("false") };
+    let limit_c = match plan.limit {
+        reswin::plan::Limit::None => green("None"),
+        other => yellow(&format!("{other:?}")),
+    };
     println!(
-        "PLATFORM-FIT: base factor {:#x} -> ceiling {} MiB (size_idx {}), fits={} manageable={} limit={:?}",
-        reswin::largest_pow2_factor(bar1_base),
-        plan.aperture >> 20,
-        plan.select_idx,
-        plan.fits,
-        plan.enforceable,
-        plan.limit
+        "{} base factor {} -> ceiling {} MiB (size_idx {}), fits={} manageable={} limit={}",
+        tag("PLATFORM-FIT:"),
+        paint("36", &format!("{:#x}", reswin::largest_pow2_factor(bar1_base))),
+        paint("93", &(plan.aperture >> 20).to_string()),
+        paint("93", &plan.select_idx.to_string()),
+        fits_c,
+        mg_c,
+        limit_c
     );
+    let note = |s: &str| println!("{} {}", tag("PLATFORM-NOTE:"), yellow(s));
     match plan.limit {
         reswin::plan::Limit::None => {}
-        reswin::plan::Limit::NoAbove4G | reswin::plan::Limit::BarDowngraded => println!(
-            "PLATFORM-NOTE: BAR1 is below 4G or no 64-bit window exists. Enable the BIOS \
+        reswin::plan::Limit::NoAbove4G | reswin::plan::Limit::BarDowngraded => note(
+            "BAR1 is below 4G or no 64-bit window exists. Enable the BIOS \
              'Above 4GB MMIO BIOS assignment' (separate from Above 4G Decoding) / Above 4G \
              Decoding; a firmware/DSDT patch is the layer if the board has neither"
         ),
-        reswin::plan::Limit::WindowTooSmall => println!(
-            "PLATFORM-NOTE: the pool cannot host the advertised demand; lower the advertise \
+        reswin::plan::Limit::WindowTooSmall => note(
+            "the pool cannot host the advertised demand; lower the advertise \
              field or use a board with a larger 64-bit MMIO window"
         ),
-        reswin::plan::Limit::Fragmented => println!(
-            "PLATFORM-NOTE: total free bytes exist but no size-aligned hole; a resource \
+        reswin::plan::Limit::Fragmented => note(
+            "total free bytes exist but no size-aligned hole; a resource \
              re-layout (BIOS/rebar tool) is required"
         ),
-        reswin::plan::Limit::Alignment => println!(
-            "PLATFORM-NOTE: the BAR1 base's power-of-two factor caps the aperture; move the \
+        reswin::plan::Limit::Alignment => note(
+            "the BAR1 base's power-of-two factor caps the aperture; move the \
              base at the firmware/BIOS layer"
         ),
-        reswin::plan::Limit::Unsupported => println!(
-            "PLATFORM-NOTE: the target size is not advertised by this device"
+        reswin::plan::Limit::Unsupported => note(
+            "the target size is not advertised by this device"
         ),
-        reswin::plan::Limit::Unknown => println!(
-            "PLATFORM-NOTE: low-confidence platform model; treat the ceiling as advisory"
+        reswin::plan::Limit::Unknown => note(
+            "low-confidence platform model; treat the ceiling as advisory"
         ),
         reswin::plan::Limit::Tamper | reswin::plan::Limit::BridgeNotContained => {}
     }
@@ -4513,24 +4718,38 @@ fn bar1_scan_probe(drv: &dyn Phys, instance: &str, bdf: Option<(u32, u32, u32)>)
 /// CAP = supported-sizes bitmap (raw bit n = 2^n MB).
 fn print_config_rebar(drv: &dyn Phys, instance: &str, bdf: Option<(u32, u32, u32)>) {
     let Some(did) = dev_id_from(instance) else {
-        println!("config-space ReBAR: no DEV_ in DeviceID - skipped");
+        println!(
+            "{} {}",
+            tag("config-space ReBAR:"),
+            yellow("no DEV_ in DeviceID - skipped")
+        );
         return;
     };
     let Some((bus, dev, func)) = bdf else {
         println!(
-            "config-space ReBAR: bdf not derivable from PnP bus/address properties - skipped"
+            "{} {}",
+            tag("config-space ReBAR:"),
+            yellow("bdf not derivable from PnP bus/address properties - skipped")
         );
         return;
     };
     let Some(mcfg) = mcfg_base_for(bus) else {
-        println!("config-space ReBAR: no MCFG/MMCONFIG for bus {bus} - unavailable on this firmware");
+        println!(
+            "{} {}",
+            tag("config-space ReBAR:"),
+            yellow(&format!("no MCFG/MMCONFIG for bus {bus} - unavailable on this firmware"))
+        );
         return;
     };
     let ecam = mcfg + ((bus as u64) << 20) + ((dev as u64) << 15) + ((func as u64) << 12);
     let win = match drv.map_physical(ecam, 1) {
         Ok(win) => win,
         Err(e) => {
-            println!("config-space ReBAR: ECAM map failed ({e}) - skipped");
+            println!(
+                "{} {}",
+                tag("config-space ReBAR:"),
+                yellow(&format!("ECAM map failed ({e}) - skipped"))
+            );
             return;
         }
     };
@@ -4539,10 +4758,19 @@ fn print_config_rebar(drv: &dyn Phys, instance: &str, bdf: Option<(u32, u32, u32
     let (vid, cdid) = (idword & 0xffff, (idword >> 16) & 0xffff);
     if vid != 0x10de || cdid != did as u32 {
         println!(
-            "config-space ReBAR: ECAM page reads {vid:04x}:{cdid:04x}, expected 10de:{did:04X} - bdf mismatch, skipped"
+            "{} {}",
+            tag("config-space ReBAR:"),
+            red(&format!(
+                "ECAM page reads {vid:04x}:{cdid:04x}, expected 10de:{did:04X} - bdf mismatch, skipped"
+            ))
         );
         return;
     }
+    let rebar_hdr = || {
+        tag(&format!(
+            "config-space ReBAR (bus {bus} dev {dev} fn {func}):"
+        ))
+    };
     let mut off: u32 = 0x100;
     let mut found = false;
     let mut ff_stop: Option<u32> = None;
@@ -4571,7 +4799,14 @@ fn print_config_rebar(drv: &dyn Phys, instance: &str, bdf: Option<(u32, u32, u32
             let first_ctrl = rd(off + 8);
             let n_bars = ((first_ctrl >> 5) & 0x7) as u32;
             println!(
-                "config-space ReBAR (bus {bus} dev {dev} fn {func}): cap @{off:#06x} - {n_bars} resizable BAR(s)"
+                "{} cap @{} - {} resizable BAR(s)",
+                rebar_hdr(),
+                paint("36", &format!("{off:#06x}")),
+                if n_bars > 0 {
+                    green(&n_bars.to_string())
+                } else {
+                    yellow(&n_bars.to_string())
+                }
             );
             for b in 0..n_bars {
                 let cap = rd(off + 4 + 8 * b);
@@ -4596,11 +4831,11 @@ fn print_config_rebar(drv: &dyn Phys, instance: &str, bdf: Option<(u32, u32, u32
                     }
                 }
                 println!(
-                    "  BAR{} supported [{}] current {} MiB (size_idx {})",
-                    ctrl & 0x7,
-                    supported,
-                    1u64 << size_idx,
-                    size_idx
+                    "  {} supported [{}] current {} MiB (size_idx {})",
+                    paint("1;36", &format!("BAR{}", ctrl & 0x7)),
+                    paint("36", &supported),
+                    paint("93", &format!("{}", 1u64 << size_idx)),
+                    paint("93", &size_idx.to_string())
                 );
             }
             found = true;
@@ -4617,11 +4852,17 @@ fn print_config_rebar(drv: &dyn Phys, instance: &str, bdf: Option<(u32, u32, u32
     }
     if let Some(w) = ff_stop {
         println!(
-            "config-space ReBAR (bus {bus} dev {dev} fn {func}): extended config reads all-FF at {w:#06x} - SR-IOV VF / virtualized function, extended caps unreadable here"
+            "{} {}",
+            rebar_hdr(),
+            yellow(&format!(
+                "extended config reads all-FF at {w:#06x} - SR-IOV VF / virtualized function, extended caps unreadable here"
+            ))
         );
     } else if !found {
         println!(
-            "config-space ReBAR (bus {bus} dev {dev} fn {func}): no 0x15 capability - card does not advertise resizable BAR (A4G/ReBAR board settings cannot resize this card's BAR1)"
+            "{} {}",
+            rebar_hdr(),
+            yellow("no 0x15 capability - card does not advertise resizable BAR (A4G/ReBAR board settings cannot resize this card's BAR1)")
         );
     }
     // Link capability line (field round 3): the OS-side Gen2 verification
@@ -4674,16 +4915,33 @@ fn print_config_rebar(drv: &dyn Phys, instance: &str, bdf: Option<(u32, u32, u32
             speeds = "none".into();
         }
         let downgrade = if nlw != 0 && nlw != mlw { " (downgraded)" } else { "" };
-        println!(
-            "config-space link caps (bus {bus} dev {dev} fn {func}): \
-LnkCap max {} x{mlw}{} | LnkSta {} x{nlw}{downgrade} | LnkCap2 [{speeds}] | LnkCtl2 TLS {}",
+        let cap_s = format!(
+            "{} x{mlw}{}",
             gen_name(mls),
-            if dlllarc { " DLLLARC+" } else { "" },
-            gen_name(cls),
-            gen_name(tls),
+            if dlllarc { " DLLLARC+" } else { "" }
+        );
+        let sta_s = format!("{} x{nlw}{downgrade}", gen_name(cls));
+        let sta_c = if downgrade.is_empty() {
+            green(&sta_s)
+        } else {
+            red(&sta_s)
+        };
+        println!(
+            "{} LnkCap max {} | LnkSta {} | LnkCap2 [{}] | LnkCtl2 TLS {}",
+            tag(&format!(
+                "config-space link caps (bus {bus} dev {dev} fn {func}):"
+            )),
+            paint("36", &cap_s),
+            sta_c,
+            paint("36", &speeds),
+            paint("36", &gen_name(tls)),
         );
     } else {
-        println!("config-space link caps: no PCIe capability (0x10) found in the chain - skipped");
+        println!(
+            "{} {}",
+            tag("config-space link caps:"),
+            yellow("no PCIe capability (0x10) found in the chain - skipped")
+        );
     }
     drop(win);
 }
@@ -4709,22 +4967,33 @@ fn print_xve_reset_ctrl(drv: &dyn Phys, instance: &str, bdf: Option<(u32, u32, u
     let rd = |off: u32| win.read32(off);
     let idw = rd(0);
     if idw & 0xffff != 0x10de || (idw >> 16) as u16 != did {
-        println!("XVE-RESET (config 0x700): ECAM page is not this function - skipped");
+        println!(
+            "{} {}",
+            tag("XVE-RESET (config 0x700):"),
+            yellow("ECAM page is not this function - skipped")
+        );
         return;
     }
     let v = rd(0x700);
     if v == 0xFFFF_FFFF || v == 0 {
-        println!("XVE-RESET (config 0x700): = {} (no XVE reset-control window)", hx32(v));
+        println!(
+            "{} = {} ({})",
+            tag("XVE-RESET (config 0x700):"),
+            hx32(v),
+            yellow("no XVE reset-control window")
+        );
         return;
     }
+    let decoupled = (v >> 17) & 1 == 0;
     println!(
-        "XVE-RESET (config 0x700): = {} bit17={} ({})",
+        "{} = {} bit17={} ({})",
+        tag("XVE-RESET (config 0x700):"),
         hx32(v),
-        (v >> 17) & 1,
-        if (v >> 17) & 1 == 0 {
-            "hot/fundamental reset decoupled (bench sample; read-only witness)"
+        paint("93", &((v >> 17) & 1).to_string()),
+        if decoupled {
+            green("hot/fundamental reset decoupled (bench sample; read-only witness)")
         } else {
-            "coupling bit set"
+            yellow("coupling bit set")
         }
     );
 }
@@ -4804,6 +5073,149 @@ fn dstate(s: u32) -> &'static str {
     }
 }
 
+/// Colored D-state: D0 green (alive), D1/D2 yellow (intermediate), D3 red.
+fn dstate_c(s: u32) -> String {
+    match s {
+        0 => green("D0"),
+        1 | 2 => yellow(dstate(s)),
+        _ => red("D3"),
+    }
+}
+
+/// Decoded `CM_POWER_DATA` (CM_DRP_DEVICE_POWER_DATA / 0x1F) - the same
+/// binary blob Device Manager renders under "Power data". x64 layout:
+/// PD_Size@0, PD_MostRecentPowerState@4, PD_Capabilities@8, D1/D2/D3
+/// latency@12/16/20, PD_PowerStateMapping[7]@24..52 (index 0 =
+/// Unspecified, 1..6 = S0..S5), PD_DeepestSystemWake@52.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CmPowerData {
+    size: u32,
+    capabilities: u32,
+    mapping: [u32; 7],
+    deepest_wake: u32,
+}
+
+fn decode_cm_power_data(buf: &[u8]) -> Option<CmPowerData> {
+    if buf.len() < 56 {
+        return None;
+    }
+    let leaf = |off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+    let size = leaf(0);
+    if size < 56 || size as usize > buf.len() {
+        return None;
+    }
+    let mut mapping = [0u32; 7];
+    for (i, v) in mapping.iter_mut().enumerate() {
+        *v = leaf(24 + i * 4);
+    }
+    Some(CmPowerData {
+        size,
+        capabilities: leaf(8),
+        mapping,
+        deepest_wake: leaf(52),
+    })
+}
+
+/// Read-only devnode property read; None when absent/unreadable.
+fn read_cm_power_data(devinst: u32) -> Option<CmPowerData> {
+    let mut buf = [0u8; 64];
+    let mut len = buf.len() as u32;
+    let cr = unsafe {
+        cm::CM_Get_DevNode_Registry_PropertyW(
+            devinst,
+            cm::CM_DRP_DEVICE_POWER_DATA,
+            core::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            0,
+        )
+    };
+    if cr != cm::CR_SUCCESS || len < 56 {
+        return None;
+    }
+    decode_cm_power_data(&buf[..(len as usize).min(buf.len())])
+}
+
+fn pd_state_name(s: u32) -> &'static str {
+    match s {
+        0 => "unspecified",
+        1 => "D0",
+        2 => "D1",
+        3 => "D2",
+        4 => "D3",
+        _ => "?",
+    }
+}
+
+fn pd_caps_summary(caps: u32) -> String {
+    const BITS: [(u32, &str); 9] = [
+        (0x001, "PDCAP_D0_SUPPORTED"),
+        (0x002, "PDCAP_D1_SUPPORTED"),
+        (0x004, "PDCAP_D2_SUPPORTED"),
+        (0x008, "PDCAP_D3_SUPPORTED"),
+        (0x010, "PDCAP_WAKE_FROM_D0_SUPPORTED"),
+        (0x020, "PDCAP_WAKE_FROM_D1_SUPPORTED"),
+        (0x040, "PDCAP_WAKE_FROM_D2_SUPPORTED"),
+        (0x080, "PDCAP_WAKE_FROM_D3_SUPPORTED"),
+        (0x100, "PDCAP_WARM_EJECT_SUPPORTED"),
+    ];
+    let mut names: Vec<&str> = Vec::new();
+    for (bit, name) in BITS {
+        if caps & bit != 0 {
+            names.push(name);
+        }
+    }
+    if names.is_empty() {
+        String::from("none")
+    } else {
+        names.join(",")
+    }
+}
+
+/// `S0->D0 S1->unspecified ... S5->D3` (PD_PowerStateMapping[1..7]).
+/// D0 green; unspecified/intermediate yellow; D3 red (rail-off risk).
+fn pd_mapping_summary(pd: &CmPowerData) -> String {
+    let mut out = String::new();
+    for (i, label) in ["S0", "S1", "S2", "S3", "S4", "S5"].iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let st = pd.mapping[i + 1];
+        let shown = match st {
+            1 => green("D0"),
+            2 | 3 => yellow(pd_state_name(st)),
+            4 => red("D3"),
+            _ => yellow(pd_state_name(st)),
+        };
+        out.push_str(&format!("{label}->{shown}"));
+    }
+    out
+}
+
+fn print_cm_power_data(devinst: u32) {
+    match read_cm_power_data(devinst) {
+        Some(pd) => {
+            println!(
+                "{} card power data: caps={} ({})",
+                tag("POWER:"),
+                hx32(pd.capabilities),
+                pd_caps_summary(pd.capabilities)
+            );
+            println!("{} card power mapping: {}", tag("POWER:"), pd_mapping_summary(&pd));
+            println!(
+                "{} {}",
+                tag("POWER:"),
+                yellow("power-data note: S4->D3 is hibernate full power-off; S3->D3 is the D3 target - rail loss when platform D3cold/_PR3 engages, not proven by this map alone")
+            );
+        }
+        None => println!(
+            "{} {}",
+            tag("POWER:"),
+            yellow("card power data unreadable (CM_DRP_DEVICE_POWER_DATA)")
+        ),
+    }
+}
+
 /// POWER section (v0.6.8, read-only): the card's PMCSR and the PMCSR of its
 /// upstream root port. The platform SSDT puts `_PR3` on the PEG ports and
 /// `_OFF` is PERST# + slot-rail-off (docs/evidence/tu106-1f07-acpi-dump/
@@ -4817,18 +5229,22 @@ fn print_power_state(drv: &dyn Phys, devinst: u32, instance: &str, bdf: Option<(
         _ => None,
     };
     let card_msg = match card {
-        Some((raw, s)) if s == 3 => format!("POWER: card PMCSR = {} ({raw:#06x})", red(dstate(s))),
-        Some((raw, s)) => format!("POWER: card PMCSR = {} ({raw:#06x})", dstate(s)),
+        Some((raw, s)) => format!("{} card PMCSR = {} ({raw:#06x})", tag("POWER:"), dstate_c(s)),
         None => format!(
-            "POWER: card config space unreadable ({})",
-            if bdf.is_none() { "no bdf" } else { "no answer / no PM capability" }
+            "{} {}",
+            tag("POWER:"),
+            yellow(&format!(
+                "card config space unreadable ({})",
+                if bdf.is_none() { "no bdf" } else { "no answer / no PM capability" }
+            ))
         ),
     };
     println!("{card_msg}");
+    print_cm_power_data(devinst);
 
     let mut parent = 0u32;
     if unsafe { cm::CM_Get_Parent(&mut parent, devinst, 0) } != cm::CR_SUCCESS {
-        println!("POWER: root port: devnode has no parent - skipped");
+        println!("{} {}", tag("POWER:"), yellow("root port: devnode has no parent - skipped"));
         return;
     }
     let pid = cm_device_id(parent).unwrap_or_default();
@@ -4837,25 +5253,36 @@ fn print_power_state(drv: &dyn Phys, devinst: u32, instance: &str, bdf: Option<(
         cm_dword(parent, cm::CM_DRP_ADDRESS),
     );
     let Some((b, a)) = pbus.zip(paddr) else {
-        println!("POWER: root port {pid}: bus/address properties missing - skipped");
+        println!(
+            "{} {}",
+            tag("POWER:"),
+            yellow(&format!("root port {pid}: bus/address properties missing - skipped"))
+        );
         return;
     };
     let pbdf = (b, (a >> 16) & 0x1F, a & 0xF);
-    let tag = pid.strip_prefix("PCI\\").unwrap_or(&pid)
+    let ptag = pid.strip_prefix("PCI\\").unwrap_or(&pid)
         .split("&SUBSYS").next().unwrap_or("")
         .to_string();
     match read_pmcsr(drv, pbdf, None) {
         Some((raw, 3)) => println!(
-            "POWER: root port {:02x}:{:02x}.{} {tag} PMCSR = {} ({raw:#06x}) -> the platform _PR3/_OFF path is ENGAGED: PERST# asserted, slot rail off - the unlock cannot survive this state",
-            pbdf.0, pbdf.1, pbdf.2, red(dstate(3))
+            "{} root port {:02x}:{:02x}.{} {ptag} PMCSR = {} ({raw:#06x}) -> {}",
+            tag("POWER:"),
+            pbdf.0, pbdf.1, pbdf.2,
+            red(dstate(3)),
+            red("the platform _PR3/_OFF path is ENGAGED: PERST# asserted, slot rail off - the unlock cannot survive this state")
         ),
         Some((raw, s)) => println!(
-            "POWER: root port {:02x}:{:02x}.{} {tag} PMCSR = {} ({raw:#06x}) -> rail intact (only D3cold of the port runs _OFF)",
-            pbdf.0, pbdf.1, pbdf.2, dstate(s)
+            "{} root port {:02x}:{:02x}.{} {ptag} PMCSR = {} ({raw:#06x}) -> {}",
+            tag("POWER:"),
+            pbdf.0, pbdf.1, pbdf.2,
+            dstate_c(s),
+            green("rail intact (only D3cold of the port runs _OFF)")
         ),
         None => println!(
-            "POWER: root port {:02x}:{:02x}.{} {tag} PMCSR unreadable - skipped",
-            pbdf.0, pbdf.1, pbdf.2
+            "{} {}",
+            tag("POWER:"),
+            yellow(&format!("root port {:02x}:{:02x}.{} {ptag} PMCSR unreadable - skipped", pbdf.0, pbdf.1, pbdf.2))
         ),
     }
 }
@@ -4875,11 +5302,14 @@ fn print_power_state(drv: &dyn Phys, devinst: u32, instance: &str, bdf: Option<(
 fn print_rtd3_key(instance: &str, devinst: u32) {
     match card_driver(instance, devinst) {
         Some(cd) => println!(
-            "POWER: RTD3 policy = {} - EnableRuntimePowerManagement on the adapter driver key",
+            "{} RTD3 policy = {} - EnableRuntimePowerManagement on the adapter driver key",
+            tag("POWER:"),
             rtd3_verdict(cd.rtd3)
         ),
         None => println!(
-            "POWER: RTD3 policy: driver key unresolvable (device not started / driver never installed this boot?)"
+            "{} {}",
+            tag("POWER:"),
+            yellow("RTD3 policy: driver key unresolvable (device not started / driver never installed this boot?)")
         ),
     }
 }
@@ -7652,6 +8082,8 @@ WHAT IT DOES:
          trustworthy link-speed criterion)
        - POWER: card and upstream root-port PMCSR / D-state - the register-side witness of the
          platform _PR3/_OFF rail path
+       - POWER: CM_POWER_DATA system-state -> device-state map (Device Manager "Power data":
+         capabilities + S0..S5 -> D0..D3; S3->D3 / S4->D3 on a desktop dGPU)
        - POWER: RTD3 policy - the per-adapter EnableRuntimePowerManagement driver-key DWORD
          (0 = the driver will not park this card)
   4. unlock verdict: FEAT SS0/SS1 == 0x88888888/0x8 => UNLOCKED (field-proven to persist in
@@ -10112,4 +10544,36 @@ mod tests {
         );
         assert!(hits.iter().all(|&(off, _)| off < 0x0008_0000));
     }
+    #[test]
+    fn cm_power_data_decodes_device_manager_power_data() {
+        // Screenshot layout: caps 0x19 = D0|D3|wake-from-D0; S0->D0,
+        // S1/S2 unspecified, S3/S4/S5 -> D3.
+        let mut b = [0u8; 56];
+        b[0..4].copy_from_slice(&56u32.to_le_bytes());
+        b[4..8].copy_from_slice(&1u32.to_le_bytes()); // most recent D0
+        b[8..12].copy_from_slice(&0x19u32.to_le_bytes());
+        for (i, v) in [0u32, 1, 0, 0, 4, 4, 4].iter().enumerate() {
+            let off = 24 + i * 4;
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let pd = decode_cm_power_data(&b).expect("decode");
+        assert_eq!(pd.size, 56);
+        assert_eq!(pd.capabilities, 0x19);
+        assert_eq!(pd.mapping, [0, 1, 0, 0, 4, 4, 4]);
+        assert_eq!(pd.deepest_wake, 0);
+        assert_eq!(
+            pd_caps_summary(pd.capabilities),
+            "PDCAP_D0_SUPPORTED,PDCAP_D3_SUPPORTED,PDCAP_WAKE_FROM_D0_SUPPORTED"
+        );
+        let map = pd_mapping_summary(&pd);
+        assert_eq!(
+            map,
+            "S0->D0 S1->unspecified S2->unspecified S3->D3 S4->D3 S5->D3"
+        );
+        assert!(decode_cm_power_data(&b[..52]).is_none());
+        let mut bad = b;
+        bad[0..4].copy_from_slice(&48u32.to_le_bytes());
+        assert!(decode_cm_power_data(&bad).is_none());
+    }
+
 }
