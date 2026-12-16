@@ -18,6 +18,7 @@
 - [pmxdrv.sys 的安全模型与权衡（必读披露）](#pmxdrv)
 - [杀毒软件报毒怎么办？](#av-fp)
 - [booter status 0x89 是什么？](#bridge-bme)
+- [booter `MAILBOX0=0x47` / 载荷 canary 自旋是什么？](#booter-47)
 - [选 U 盘一闪回到启动菜单或直接进系统，盘上没有 loader.log？](#no-boot)
 - [事务成功后为什么会复位或黑屏？](#reconnect)
 - [黑屏、STOP 或驱动异常后怎样恢复？](#recovery)
@@ -194,6 +195,8 @@ Turing 的 `gsp_boot_tu10x.bin` 是 proven GspRmBoot 归档的前 `0x6000` 字�
 
 TU106 + GSP 模式有休眠恢复后成功交棒的实测，但这不能代替其他机器的系统侧检查。详见 [系统内验证](#ssdiag)。
 
+**ACPI 表补丁路线（2026-12-15 G614JV 混合模式休眠恢复首验）**：混合模式的休眠恢复断轨可经 boot 期内核 ACPI 表内存补丁封死——四档门控 `\tx-acpi-patch.txt`（无文件惰性 / `mode scan` 只读分类报告 / `mode patch` 定位补丁 / 描述符-free `mode all` 单引导 scan→classify→全靶 patch / `mode D3`、`mode GC6` 单路径消融；tx.ini `acpi_patch = scan|patch|all|D3|GC6` 门控描述符，v2.2.3-acpi.9 起旧 `auto` 档名移除并拒收），scan 报告经 `--from-scan` 机械转 v2 定位描述符，把 `PowerResource._OFF` 与 `GC6I` 方法体等长 no-op（`a4 00`+`a3` 填充，hash 钉 + 先验后写 + 读回 + 回滚，易失每引导重放）；`all` 档强 `_ADR` 锚 only，读回失败回滚全 boot 改动（OVMF 接线冒烟：[acpi-auto-ovmf](evidence/acpi-auto-ovmf/README.md)；G614JV 单引导首测一次成功：[ad107-28e0-auto-first-1215](evidence/ad107-28e0-auto-first-1215/README.md)）。G614JV（AD107 `10de:28e0` 混合）scan 19 表命中 2 靶（`RplSBTbt` `PXP_._OFF` pick 8 + `Opt2Tabl` `GC6I` pick 1），两次引导 `FINAL 2/2 verified by read-back`；按 patched 会话休眠（S4）→ U 盘重放解锁+patch → resume 后 **ACPI patch 与解锁系统内保留**（此前该机混合模式休眠恢复不保留）。证据：[ad107-28e0-hibernate-acpi-1215](evidence/ad107-28e0-hibernate-acpi-1215/README.md)。**TDR 记录更正与回退（2026-12-15）**：现场曾出现 `\Device\Video3 UCodeReset TDR occurred on GPUID:100`（[现场记录](evidence/ad107-28e0-gcoff-tdr-1215/README.md)）；业主随后更正该 TDR 爆炸来自隔壁 NVOC 项目做 DirectMeasure 读取频率的 V3 结构体实验崩溃，**与 GCOFF 及本仓 ACPI patch 无关**（原始日志保留）。v2.2.3-acpi.7 曾基于该误判改为根口 `_PR3`→`XPR3` + `_S0W`→`Return(0)` 能力门控，已**完全回退**；`v2.2.3-acpi.8` 回到 v2.2.3-acpi.6 的 `auto` 基线（classify 全靶 no-op；v2.2.3-acpi.9 起改名 `all`），并只新增 `tx.ini acpi_patch = D3|GC6` 两个单路径消融档：`D3` 只打 rule-a/b D3/断轨靶，`GC6` 只打 rule-c `GC6I`（互不触碰），用于单路径对照解锁保留；**D3-only 现场首例为 positive——解锁成功**（2026-12-15 G614JV，业主判读，[ad107-28e0-d3-only-1215](evidence/ad107-28e0-d3-only-1215/README.md)）。
+
 <a id="linux"></a>
 
 ## Linux 日志全绿，为什么没有提升？
@@ -283,6 +286,8 @@ sudo update-initramfs -u
 对图库吞吐，比解锁更大的杠杆通常是**总 KV 预算内的并发槽位**：llama.cpp 的槽位受 `-c` 总量限制，8K/槽在 12 GB 上大约 5–6 槽；实际请求只有 ~1.6K token 时把每槽上下文降到 2–4K，槽位可上到 8–12，权重每步只读一次，摊薄收益才兑现。KV cache q8_0 可把 KV 读量减半。
 
 做 A/B 时两次引导只差解锁（解锁每引导易失），不要把 RTD3 混进同一窗口；先用同引导的 cuBLAS FP16→FP32acc GEMM 对照确认门确实开了（预期 ~1.8×；同矩阵两张 3060 12 GB——GA106 桌面与 `2520`——FP16/BF16 为 1.80–1.86×，INT8 基本不变），再把「GEMM 响应、Q4_K_M 不响应」并置。
+
+**Strata + MoE 量化模型（issue #341：Qwen4-35B-A3B GSQ-RCO IQ3_XXS，strata 0.1.77 / CUDA 13）**：结论同源，且同样是路径判据而非量化名。Strata 的 decode 走自有 `iq_mmvq`（q8_1 激活 × IQ3_XXS 权重，`dp4a` int8，CUDA core；同时受显存带宽约束）；prompt 的 routed experts（MoE 长 prompt 的大头）走 llama.cpp MMQ 或 Strata fused int8 kernel——权重解码成 int8 tile，指令为 `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`（INT8 张量核 + INT32 累加）。两条都在解锁门外（INT8 IMMA / DP4A 出厂全速）。只有 dense 投影（attention/SSM/shared 等）反量化到 BF16/FP16 后走 cuBLAS `CUBLAS_COMPUTE_32F`（FP32 累加）在门内，但在 35B-A3B 的 MoE 里份额小。想验证/利用解锁路径：Strata 设 `STRATA_PREFILL_MMQ=0` 强制 prompt 专家走 FP16 路径（反量化到 FP16 + cuBLAS FP16→FP32acc），做固定长度同 boot A/B（注意反量化开销、FP16 MAC 峰值只有 INT8 一半，未必比 MMQ 快）；`STRATA_PF_WMMA=1`（FP16 张量核 tile、FP32 sums）只覆盖部分 down 类型，Qwen4 GSQ-RCO IQ3_XXS 的 routed down 含 IQ2_XXS/IQ2_XS/IQ2_S，未必在覆盖表内；或换 vLLM + Marlin（W4A16，`mma.sync … f32.f16.f16.f32`）/ BF16 非量化负载。单 token decode 永远不该用来验证解锁；先做同 boot cuBLAS FP16→FP32acc GEMM（~1.8–2×）对照确认门开。详见[证据档](evidence/issue341-2206-h610-0x47-provenance/README.md)。
 
 <a id="relock"></a>
 
@@ -405,7 +410,7 @@ dGPU 的电只有两种来源：桌面由插槽直供；笔记本/一体机的 d
 **系统内金丝雀读数（同日补录）**：进系统 `ssdiag`（0.6.7+ 判定行）读回 `VERDICT [ada]: UNLOCKED (override values live)`、`CANARY: cleared + SS live - a reset happened but the AON island survived it (FLR/SBR class, not a rail-off)`。这把结论在**第二条独立证据轴**上又钉了一遍：金丝雀清零=本引导确实发生过一次 FLR/SBR 级复位，SS 活着=**撤电没有发生**——与第 1 行 rail 断的形态（金丝雀和 FEAT 一起没）正相反。这也是判读四格里“清零 + FEAT 完好”格的**首个实例记录**（#37 Victus 占“两者一起没”、#109 B650 占“完好+完好”、TU106 桌面对照占“完好+被抹”写入型）。关掉 ACPI D3 的效果由此在两条轴上同时可见：状态轴（解锁保留）与复位轴（只剩 FLR/SBR 级复位，AON 岛按设计存活——它只在撤电时复位，其余复位源够不着它）。
 
 价值在方向上：此前“混合模式进系统丢解锁 = ACPI D3 断电”是从 `POWER:`/`_PR3` 采样与 [#37](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/37)/[#126](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/126)/[#224](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/224) 现场归纳出的**判读**；这是第一次从**固件侧旋钮**反向验证——把固件给平台的 D3 电源路径本身关掉，丢失随之消失。第 1 行的处理顺序由此多出最优先的一档：固件有 ACPI D3 开关（含隐藏项）就先关它，比一切系统侧手段都更根本；零独显直出、欺诈器用不上的机器也多了一条路。 **2026-11-20 排序更新**：无固件开关可用的机器直接用驱动级键——[#126](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/126) 在 AMD MUXless 无 MUX 无出线的极端形态（IdeaPad Gaming 3 82K2 / `2520`）上单键转绿并收官，键的验证面现为三形态（Intel 混合本 [#254](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/254) / AMD 零出线 [#266](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/266) / AMD MUXless [#126](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/126)），见[下一实例](#relock-winrtd3)。
-**已知代价（2026-11-18 实测补充，同一台 G614JV）**：全局关闭 ACPI D3 会让**双显三模的热切换失效**——纯核显档需要 dGPU 断电，而 D3 被关后这条供电路径不复存在。表现为：切到纯核显后设备管理器里独显不消失；或消失但等价于一次单纯的驱动卸载（驱动不在了、电还在耗）。需要纯核显档（省电/续航场景）时把隐藏选项切回，或接受该档不可用——与机制表第 1 行自洽：D3 开关抑制的是"真掉电"复位源，它同时挡住了掉锁与省电，一体两面。 **换用驱动级键（[实例记录](#relock-winrtd3)，AMD+Intel 双平台）不能换回纯核显档**——2026-11-20 G614JV 实测：撤本开关、只设 `EnableRuntimePowerManagement=0` 后，混合解锁保留与 GCOFF 失效逐项与本开关一致，**ghelper 热切换进纯核显同样失效**（切档断电需要驱动发起运行时 D3 配合，键把它一并拦了；本节早先"模式切换走固件路径、不受键影响"的推断被此轮证伪）。两旋钮在系统内行为等价（保留/GCOFF/热切换三项一致），选择只看运维属性：键=免固件、单卡粒度、可脚本撤销、仅 Windows；本开关=全局生效（含 Linux）、免疫驱动升级、需隐藏菜单。
+**已知代价（2026-11-18 实测补充，同一台 G614JV）**：全局关闭 ACPI D3 会让**双显三模的热切换失效**——纯核显档需要 dGPU 断电，而 D3 被关后这条供电路径不复存在。表现为：切到纯核显后设备管理器里独显不消失；或消失但等价于一次单纯的驱动卸载（驱动不在了、电还在耗）。需要纯核显档（省电/续航场景）时把隐藏选项切回，或接受该档不可用——与机制表第 1 行自洽：D3 开关抑制的是"真掉电"复位源，它同时挡住了掉锁与省电，一体两面。 **换用驱动级键（[实例记录](#relock-winrtd3)，AMD+Intel 双平台）不能换回纯核显档**——2026-11-20 G614JV 实测：撤本开关、只设 `EnableRuntimePowerManagement=0` 后，混合解锁保留与 GCOFF 失效逐项与本开关一致，**ghelper 热切换进纯核显同样失效**（切档断电需要驱动发起运行时 D3 配合，键把它一并拦了；本节早先"模式切换走固件路径、不受键影响"的推断被此轮证伪）。**例外/更新（2026-12-15，ACPI 表补丁 `all` 档，G614JV）**：不走上述两个旋钮、改用 ACPI 表 no-op 补丁封 AML 断轨时，GHelper 热切换纯核显**仍可用**——设备管理器中独显正确消失（真实断电），切回混合模式读回 `not_unlocked`（完整掉电；混合模式防回锁失效模式与纯核显档省电两立）。原因是 GHelper 走 `\\.\ATKACPI` → `AsusWmiAcpi.sys` → WMI `DEVS(0x00090020)`（ASUS System Control Interface v3 厂商通道），与被补丁的 `PXP_._OFF`/`GC6I` 正交；完整 19 表 ACPI dump 已闭合到 AML：DSDT `ATKD.WMNB` 的 `DEVS 0x00090020` → `RGPU()` 发 Eject Request → `Opt2Tabl` `_EJ0` 直接调 `PEG1.POFF()`（复位/时钟/电源 GPIO）并置 `CUMA=1`（`_STA` 返回 0 隐藏独显）→ `SECC(0x40,1)`，不经过 `PXP_._OFF`/`GC6I`（证据 [ad107-28e0-hotswitch-acpi-1215](evidence/ad107-28e0-hotswitch-acpi-1215/README.md)）。逆向见 [asus-gpu-hotswitch-research.md](asus-gpu-hotswitch-research.md)。两旋钮在系统内行为等价（保留/GCOFF/热切换三项一致），选择只看运维属性：键=免固件、单卡粒度、可脚本撤销、仅 Windows；本开关=全局生效（含 Linux）、免疫驱动升级、需隐藏菜单。
 
 固件里找不到这个开关的话：[gsetupmod](https://github.com/MikeWuPing/gsetupmod)（第三方 UEFI 设置浏览器，解析固件 HII/IFR、把 `SUPPRESS_IF` 隐藏项以可编辑形式显示、经 UEFI 变量写回）——**与本项目无关**，开发者在 G614JV 上实测：在其中关闭 ACPI D3 与解锁隐藏 BIOS 菜单效果一致。约束如实：镜像未签名（需 Secure Boot 关闭）；个人使用免费、商用需联系作者；改的是固件 setup 变量——一次只改一项并记录改了什么。
 
@@ -428,6 +433,8 @@ dGPU 的电只有两种来源：桌面由插槽直供；笔记本/一体机的 d
 - **特权通道两段式**：Legion Zone → WMI（`LENOVO_GAMEZONE_DATA`，方法 65）→ DSDT `WMAA` 把 2 位显示模式写进 **EC RAM 0x53**（运行时状态，重启后固件读值物化配置）；变量写则由 **SW SMI（口 0xB2 触发、0xB3 命令 0xB/0xC）→ 固件 `LegionZoneSmm` 模块在 SMM 上下文里经 HII RouteConfig 写 `Setup` 变量 `0x1AA=4/2`**（与报告者实测逐字吻合）。SMM 上下文的 HII/变量服务是受信路径——这就是"特权"的全部来源。
 - **该通道是固定命令表（1–4、0xB、0xC），不是任意写原语**：`0x6E0` 不在表上，无法借道；loader 复刻 SMI 端口写只能重放固定命令。
 - **出路 = loader 的 ACPI 表内存补丁（引擎已并入主线，2026-12-12）**：该机 dGPU 断电链被证**全部走 AML/GPIO**（`PXP._OFF→POFF` GPIO 断轨、`_PS3` 迁移径、`GC6I` 径，三条），Windows 消费 EFI 配置表指向的内存表、不回读 flash（ReBarUEFI/X58Above4G 先例）。`\tx-acpi-patch.txt` 臂（描述符格式与纪律见[tx-ini.md](tx-ini.md)）实现了整表 SHA-256 钉死 + 同长字节补丁 + 读回验证/回滚的完整引擎（sim 主机端测试 9 例全绿）；每台机器的补丁偏移由该机自己的 `\tx-acpi-dump` 导出在主机侧生成——易失、每次引导重放，与 gsetupmod 的持久写相反，符合本项目哲学。**最省事的立即可用方案是 HDMI 诱骗器**：该机 `_OFF` 开头检查 HPD 引脚（`SCLK==0x0A` 分支，任何显示挂在 dGPU 直出口上即拒绝断电）——#224 实证绕法的固件级机理证明，零软件、可逆。
+
+**已解（2026-12-15，三轮闭环）**：TU106 机制轮（`PASS … verified by read-back` + 解锁共存）→ 首轮实机 1/2（ssdt-0a PASS；ssdt-0c 拒收——**混合模式与独显直连加载不同的 ssdt-0c 变体**，11704B vs 14273B；19 张表逐 hash 对比 17 张逐位一致、唯 0c 按模式选表；"第 19 张表"= 305B `PEGP._ON/_OFF` 薄包装，直连轮不加载）→ v2 三 edit（ssdt-0a 双 edit：`PXP._OFF`@0x7739 + **`PEG1.POFF`@0x7c02**——独立于 PXP._OFF 的完整断轨序列，被 305B 包装与 DSDT `VDOF` 两路活调用，首轮漏封；ssdt-0c 混合变体 `GC6I`@0xe00）→ **成功闭环**：`FINAL 2/2 verified by read-back`、补丁后 hash 与本地预合成逐位一致（`dd7b619a…`/`9020feb6…`）、混合模式 ssdiag 10s/70s/190s 三连 UNLOCKED+canary intact、合盖睡眠/唤醒 ≥3 次不解锁不丢、干净回滚（删 marker → NOT_UNLOCKED 无残留）。**EC 自主断轨假设就此否证**：AML 三径封死后 EC 无独立动作。证据：[acpi-patch-y9000k-331](evidence/acpi-patch-y9000k-331/)。附带的工程教训：v2 描述符 4136B 超 `MARKER_READ_CAP=4096` 被静默截断→fail-closed 拒收，OVMF 发布前冒烟抓住（cap→65536，v2.2.3-acpi.2）——验证阶梯（生成器 selftest→OVMF 负控→TU106 首测→远程机）逐级兑现。
 
 <a id="relock-winrtd3"></a>
 
@@ -1056,6 +1063,16 @@ loader 自 2026-12-10 起在 claim/SBR **之前**跑只读预检（`PLATFORM-WIN
 loader 会为 GPU 上游路径中需要的桥开启 Bus Master 并读回，结束时还原；日志包含 `DMA-PATH` / `BRIDGE-BME`。遇到错误时保留完整日志，检查这些行与 GPU 状态，不要仅凭状态码自行归因或改 BIOS。
 
 SVM、VT-x 和 VT-d 在已验证平台上不需要关闭。任务管理器的“虚拟化”不是 PCI Command 的 Bus Master 位。部分 AMI 机型 BIOS 的 "BME DMA Mitigation" 选项即是桥 BME 清零态的固件侧来源，保持默认即可，loader 不依赖它的开关状态。机制与证据见 [桥 BME 根因报告](bridge-bme-root-cause.md)。
+
+<a id="booter-47"></a>
+
+## booter `MAILBOX0=0x47` / 载荷 canary 自旋是什么？
+
+`MAILBOX0=0x47` + `CPUCTL=0x00000000` + `EXCI=0x00900100`（booter 点火后 `wait_plm` 超时、随后原厂签名复原并干净回滚）是 booter 的 `__stack_chk_fail`/canary 校验失败路径：DMA 进 SEC2 DMEM 栈的载荷帧不是 booter 认识的那套字节，全局 canary 均匀性不成立，按设计写 `0x47` 后自旋拒绝。机制见 [booter-secure-re-keychain](booter-secure-re-keychain.md) §6 与 [falcgen-manual](falcgen-manual.md)。
+
+**首查载荷 provenance，不要先怪平台**：日志里 `TX: V67 present ... payload 64000 bytes fnv1a32=…` 就是盘上该文件的原始字节指纹。官方 v2.2.1 的 `v67-ga102-four-plm.bin` 为 `fnv1a32=0x0fe485ba`、SHA-256 `2a0aa1f86d0b6afff5214d641d87d46dc98ef06ed908ff05d0ddbad5ffb7e197`；其他族见 `assets` manifest / `make-usbroot` 钉表。若盘上的 fnv 不等于钉定值（[#341](https://github.com/physicsdolphin/nv-uefi-unlocker/issues/341) 盘上为 `0x1e1ac00f`），这是制盘产物与官方发布不一致，不是 H610/新平台门控或 GA102 新形态——从官方 release 重新制盘并逐文件核对 `SHA256SUMS`，换回官方产物后 `fnv1a32=0x0fe485ba`、`POST-GOP`/`HANDOFF-OUT` 应全对。
+
+loader 版本屏只担保 `BOOTX64.EFI` 本身，不担保盘上 assets 产物（provenance 缺口；制盘写后回读哈希与 loader 钉版 fnv 告警已列入跟进）。`0x47` 失败会干净回滚（原厂签名复原、无残留写入），不会损坏卡，正常冷启即可用官方产物重跑。证据档：[issue341-2206-h610-0x47-provenance](evidence/issue341-2206-h610-0x47-provenance/README.md)。
 
 <a id="no-boot"></a>
 

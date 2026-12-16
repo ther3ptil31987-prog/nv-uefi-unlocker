@@ -54,3 +54,11 @@ SEC2_CPUCTL 冷值 badf5620（heavy-secure 锁，正常）。
 
 内屏亮度调节失效（卡 100%）——见 [brightness-gop-skip-OBSERVATION.md]
 （同机、同 boot 的 handoff 路径观测）。
+
+## 关联观测（2026-12-15）
+
+混合模式休眠恢复 + ACPI patch 首验（19 表 scan 2 靶 → patch `FINAL 2/2` →
+S4 resume 后 patch + 解锁系统内保留）：[ad107-28e0-hibernate-acpi-1215](../ad107-28e0-hibernate-acpi-1215/README.md)。
+
+auto 档单引导首测一次成功（v2.2.3-acpi.6，免描述符，19 表 2 靶 → 双 PASS →
+`FINAL 2/2`，结果哈希与描述符轮逐位一致）：[ad107-28e0-auto-first-1215](../ad107-28e0-auto-first-1215/README.md)。

@@ -57,10 +57,10 @@
 
 ### 布尔臂（`= true` 可省略）
 
-`no_log`、`no_console`、`dry_run`、`agitate_only`、`agitate_stage`、`fwsec_only`、`exit_fw`、
+`no_log`、`no_console`、`preserve_log`、`dry_run`、`agitate_only`、`agitate_stage`、`fwsec_only`、`exit_fw`、
 `relock`、`force_continue`、`preload`、`ebs_watch`、`ebs_selftest`、
 `host_probe`、`acpi_dump`、`gop_no_reorder`、`rebar_gop`、
-`rebar_then_tx`、`no_asset_cache`
+`rebar_then_tx`、`rebar_place`、`no_asset_cache`
 
 （逐条语义见 FAQ 的 marker 表对应行；键名 = marker 名去掉 `tx-` 前缀和
 `.txt`，`tx-` 族外的 `input-reset.txt` → `input_reset`。）
@@ -68,6 +68,17 @@
 > 注意：`dry_run` / `agitate_only` / `fwsec_only` / `exit_fw` 是**四个独立布尔**，
 > 不是单选 `mode`——marker 世界的合法组合（如 dry-run + exit-fw）必须原样
 > 可表达。
+>
+> **`preserve_log`（2026-12-10，调试臂）**：有这个臂时，每次开机在创建新
+> `\loader.log` **之前**，把上一 boot 的 `\loader.log` 重命名为
+> `\loader-YYYYMMDD-HHMM.log`（同一分钟重名则退到 `HHMMSS`；没有上一份则
+> 记一行"nothing to preserve"）。选**开机时点**而不是事务末尾：事务挂死
+> 永远到不了末尾钩子（而挂死正是这个臂要留证据的场景）；开机时 FAT 卷刚
+> 挂载，没有任何打开/脏的句柄，重命名只是 `SetInfo(FileName)` 一次目录项
+> 更新，关句柄提交后即完成，不搬文件数据。EDK2 FAT 的 rename 实现是"删旧
+> dirent + 建新 dirent"，唯一风险是根目录写满导致旧日志丢失（本盘远未满时
+> 不发生）；重命名失败则退回原来的"删除旧日志"行为，不会让本次开机无日志。
+> marker `\tx-preserve-log.txt` 与 ini 键等价。
 
 ### `agitate_stage`（D#297 手术元素消融阶梯，诊断 profile 专用）
 
@@ -95,8 +106,11 @@ profile 专用）。
 | `fb_gb` | GiB 1..=64 | `tu10x-fb-gb.txt` | ini 严格 |
 | `native_gop` | 卷上 GOP 模块路径 | `tx-native-gop.txt` | 站点探测 |
 | `flush_lines` | 0..=4096 | `tx-flush-lines.txt` | ini 严格 |
-| `rebar` | `read` / `scan` / `<target>/<advertise>`（如 `11/9`；**恒斜杠形，0=该侧不写，`0/0`=整臂跳过**；裸 `11`/半斜杠拒跑） | `tx-rebar.txt`、`tx-rebar-read.txt`、`tx-rebar-scan.txt` | ini 严格（target 0..=19，advertise 0..=15）。**SBR 内建**：所有 rebar 臂自动先跑纪律窗 SBR（XVE 页 reset-gated，无 SBR=硬死锁），`sbr_gpu` 臂已随内建化退役。**基址对齐（2026-12-06 现场，D#324）**：可用尺寸还受 BAR1 基址的最大 2 的幂因子限制（`0x50000000` 只能 256M；2G 的对齐 floor=0）。两条 rebar 路由（`mmio`/`ecam`）自 2026-12-06 起在**任何写之前**读 BAR1 base（cfg `0x14`/`0x18`）并打印；target 不整除基址时直接 `REBAR: REFUSED`，**广告与控制器均零写**，不再出现"读回绿、交棒挂"。父桥窗口容量仍未读回——基址对齐通过但窗口不足的机器仍可能失败，先确认窗口。**D#324 2026-12-07 现场**：低基址（`0x50000000`）下 `8/9`/`8/6` 安全不挂但设备管理器 Code 43（4G 以下空间不足，Windows 不搬）；BIOS 隐藏项 `Above 4GB MMIO BIOS assignment`（独立于 `Above 4G Decoding`）开启后 BAR1 到 `0x6000000000`，`11/9` 正常工作并由 Windows arbiter 扩到 32G（size_idx 15）；`15/9` 仍交棒失败——**EFI 侧 target 别直接设 15**，用 2G target + 广告 9（9+6=idx15）让 OS 接球 |
+| `rebar` | `read` / `scan` / `<target>/<advertise>`（如 `11/9`；**恒斜杠形，0=该侧不写，`0/0`=整臂跳过**；裸 `11`/半斜杠拒跑） | `tx-rebar.txt`、`tx-rebar-read.txt`、`tx-rebar-scan.txt` | ini 严格（target 0..=19，advertise 0..=15）。**SBR 内建**：所有 rebar 臂自动先跑纪律窗 SBR（XVE 页 reset-gated，无 SBR=硬死锁），`sbr_gpu` 臂已随内建化退役。**`read` + `rebar_then_tx`（2026-12-10）**：rung-0 只读探针跑完后不再交棒，而是落入**原样的解锁事务**（探针零 rebar 写）——同 boot 既测 rebar 只读面又保留 SS 解锁；单独 `read` 仍是"探针后直接交棒"。TU106 实测绿：四个 XVE MMIO 读全存活且与 SAMPLE 逐位一致，SS0/SS1 与终态不变（[证据](evidence/tu106-rebar-read-tx-1210/README.md)）。**基址对齐（2026-12-10 修订）**：可用尺寸受 BAR1 基址的最大 2 的幂因子约束，但规则不是"必须整除"——两条 rebar 路由（`mmio`/`ecam`）在**任何写之前**读 BAR1 base（cfg `0x14`/`0x18`），计算硬件 floor `base & !(size-1)`，**只拒绝 floor==0**（D#324 `0x50000000`+2G：BAR 变未分配、交棒挂死；广告与控制器均零写）。floor 非零一律放行：Z170-A 现场 `0xc0000000`+11/9 floor 到 `0x80000000`，Windows 仍交付 32G 且同 boot SS 事务全绿（整除反例；旧规则会误杀已证配方）。floor 窗口包住本卡 BAR0/BAR3 时只打印 note 不拒绝，被遮挡的 BAR0 由事务第一次 READBACK 抓住。**平台窗口预检（2026-12-10，Stage A）**：claim/SBR 之前新增只读预检——父桥 64-bit prefetch 窗口（config `0x24`/`0x26`/`0x28`/`0x2c`，权威；**低 4 位是 64-bit 标志，按 `0xfff0` 掩码解码**，否则窗口整体上移 4 GiB）、ACPI `_CRS` 提示、PCI 占用与 BAR1 基址因子一起进 `reswin` 计划器，打印 `PLATFORM-WINDOW`/`PLATFORM-BRIDGE`/`PLATFORM-ROOTBRIDGE`/`PLATFORM-ACPI`/`PLATFORM-FIT`/`PLATFORM-FIT-OS`/`PLATFORM-LIMIT`。需求按**广告最大档的对齐窗**计算（不是 select）；static（已分配窗口）与 OS（host aperture，`PciRootBridgeIo` 描述符，允许重放置）两个计划分开，`enforce` 只对 OS 计划生效、host aperture 不可读时 fail-open。**注意 EFI 时这些描述符仍是当前分配，不是容量**（Z170-A 实测 OS 计划把 `10/9` 压到 256M/`WindowTooSmall`，同一 boot 的 Windows 仍交付 32G）——`enforce` 只作启发式，默认必须保持 `log`。拒绝码与算法见 [platform-window-preflight.md](platform-window-preflight.md)。默认只记录（`rebar_fit = log`），`rebar_fit = enforce` 才把 pair 收到可放置的最大档、无档可放则整臂零写跳过。**warm/resume 门（2026-12-10）**：pair 写之前**只读** PM 能力 + PMCSR；非 D0 入口（休眠恢复/快速启动交接）打印 `REBAR: REFUSED ... state=Dx` 并**零写**放弃 pair（rebar-only 则直接交棒；`rebar_then_tx` 仍会跑事务，其 `pm_preflight` 自行 force D0）。依据（2026-12-13 修正）：旧轮 (SS+rebar→SS+rebar) S4 曾硬挂死，但 rebar-7 在 10/9 正常态已有连续活例、WSL/GPU-PV 后死 n=1；门仍只对 PMCSR 非 D0 生效，不能当通用 resume 判据。**D#324 2026-12-07 现场**：低基址（`0x50000000`）下 `8/9`/`8/6` 安全不挂但设备管理器 Code 43（4G 以下空间不足，Windows 不搬）；BIOS 隐藏项 `Above 4GB MMIO BIOS assignment`（独立于 `Above 4G Decoding`）开启后 BAR1 到 `0x6000000000`，`11/9` 正常工作并由 Windows arbiter 扩到 32G（size_idx 15）；`15/9` 仍交棒失败——**EFI 侧 target 别直接设 15**，用 2G target + 广告 9（9+6=idx15）让 OS 接球 |
+| `rebar_fit` | `log`（默认）/ `enforce` | `tx-rebar-fit-enforce.txt`（仅 enforce 侧有 marker） | 枚举两值。`log` = 预检只打印不改写；`enforce` = 有可放置档则收档，无可放置档或平台模型置信度低则**整个 rebar 臂零写跳过**（若同时 `rebar_then_tx`，解锁事务继续）。无 `rebar` 臂时本键无效 |
+| `rebar_force` | 布尔（裸键/`true`） | `tx-rebar-force.txt` | **诊断臂**：强制跳过 `tx-rebar` 的整除/floor 判据，包括 D#324 的 `floor==0` 形状；日志打印 `REBAR: FORCE`。仅用于隔离判据；可能挂死，挂了完全断电、不在同会话重试。无 `rebar` 臂时无效 |
 | `rebar_route` | `mmio` / `ecam` | `tx-rebar-ecam.txt` | — |
+| `acpi_patch` | `scan` / `patch` / `all` / `D3` / `GC6`（`d3`/`gc6`/`ALL` 大小写均可；旧 `auto` 已移除并拒收） | `tx-acpi-patch.txt`（**门控不替代**——文件仍是描述符载体，键只钉档位；`all`/`D3`/`GC6` 档可用仅含对应 `mode` 行的空描述符文件开启） | 键与文件在臂点语义合并：`scan`+无文件=只读档照跑（扫描不需要内容）；`patch`+无文件=拒（写档需要描述符）；`all`+无文件=描述符-free 全靶写档（v2.2.3-acpi.6 基线语义：强 `_ADR` 锚 → classify 规则 a/b/c 全靶 `Return(0)+NoOp`）；`D3`+无文件=消融档，只打 D3/断轨靶（rule-a `PowerResource._OFF` + rule-b 断轨助手，跳过 rule-c `GC6I`）；`GC6`+无文件=消融档，只打 GC6 靶（rule-c `GC6I` 整方法 no-op，跳过 rule-a/b）；三档均强 `_ADR` 锚 only、全表先验后写、读回/回滚；键档位与文件 `mode` 行不一致=拒（零表写零 GPU 写，`ACPI-PATCH: INI-REFUSED` 日志行）。刻意**不进** marker 冲突表——与归并族不同，键和文件合法共存（`acpi_patch = patch` + 描述符文件；`acpi_patch = all` + `mode all` 空描述符文件） |
 | `wpr` | `small` / `big` | `tx-small-wpr.txt`、`tx-big-wpr.txt` | ini 严格（枚举两值；与本表两 marker 任一同设 = 拒）。**语义（2026-11-30 起）**：small-WPR（960 KiB heap，Cyridd 40HX 配方）是 **Turing 默认**——attempt8 legacy 系统内接受（`GSP Firmware=N/A`，TU106 台架）；attempt7 的 GSP-ON 仅 loader 交棒级证据（无系统内 ssdiag，2026-12-02 勘误）。**2026-12-02：small-WPR×GSP 首次系统内测试（六写 stocktail 载荷）拒收；同日 B 轮同栈换 field-proven 10 写 pivot 载荷 → 接受，几何排除，拒收变量=六写载荷终端（首要嫌疑=跳过 `0xD27` PRI 清理）；B' 轮（pivot-6w-nofill `f7cd0778`）系统内绿，写集/`0xD27` 终端均被接受；B''-stackpivot 单变量轮 2026-12-03 系统内绿（`six-stackpivot`，FF38 派发不变 + 完整 `0xD27` 清理）——H2 定谳；small-WPR 可用于 GSP，六写用 `--gate six`（=stackpivot），stocktail 终端勿用**；`wpr = big` / `\tx-big-wpr.txt` 恢复 driver-exact 大堆（TU11x 判别或回归对照用）；`wpr = small` / `\tx-small-wpr.txt` 在 GA/AD 上强制小堆（无实证，实验臂）。两 marker 同时在盘 = 拒跑（loader init 二义检查，ini 机制之外） |
 
 ### 列表臂
@@ -112,7 +126,90 @@ profile 专用）。
 `tx-no-canary.txt`、`tx-ptimer-seed.txt`、`tx-no-gsp-halt-gate.txt`、
 `tx-no-pm-preflight.txt`、`tx-no-flr.txt`、`tu10x-no-ss.txt`、
 `tx-revive-dead-slot.txt`、`tx-revive-force-sbr.txt`、
-`gop-disconnect-all.txt`（2026-11-25 自 tx-gop-disconnect 改名——原名没说 ALL）
+`gop-disconnect-all.txt`（2026-11-25 自 tx-gop-disconnect 改名——原名没说 ALL）、
+`tx-acpi-patch.txt`（内容型——文件本体是补丁描述符或 mode scan/all 标记，不是零字节旗标，见下）
+
+**`tx-acpi-patch.txt`（2026-12-12，#331 混合模式回锁研究；2026-12-15 三档门控 + v2 定位 + 描述符-free 档 all/D3/GC6）**：
+交棒前对固件 ACPI 表（DSDT/SSDT）做**内存内同长字节补丁 / 只读分类**的门控臂——
+背景、逆向依据与可行性验证见
+[hybrid-d3cold-relock-research.md](hybrid-d3cold-relock-research.md) 与
+[acpi-autoscan-study.md](acpi-autoscan-study.md)。**档位**（文件可选首行 `mode`；
+无文件 / `scan` / `patch` / 描述符-free `all` / `D3` / `GC6`；`auto` 旧档名已在
+v2.2.3-acpi.9 移除，遇到即 fail-closed 拒收）：
+
+- **无文件** = 臂惰性（现状不变）。
+- **`mode scan`**（只读档）：对运行时活动表集做结构分类（GPU BDF 全路径锚定，
+  规则 a/b/c——PowerResource._OFF 锚链 / 每端口多副本恰一份锚定且带 PWRG 证据 /
+  GC6I 锚定调用），候选 + 拒绝 + 证据写 `\acpi-scan.txt`（同时进 loader.log）；
+  **零表写零 GPU 写**；无需 hash 钉（只读）。主机侧
+  `tools/acpi_patch_gen.py --from-scan \acpi-scan.txt` 机械转 v2 描述符。
+  GPU 不在/无锚 = 全拒（fail-closed）。**等价 ini 键**：`\tx.ini` 里
+  `acpi_patch = scan`——不需要文件也能跑只读档；`acpi_patch = patch` 则必须有
+  描述符文件（见上方键表）。报告持久化三级梯（2026-12-15）：报告全文逐行进
+  loader.log（`ACPI-SCAN: REPORT` 前缀，log 才是权威证据）→ 根目录
+  `\acpi-scan.txt` → 预建 `\acpi\` 目录里的 `\acpi\scan.txt` 副本（目录不存在
+  则跳过——QEMU vvfat 对 guest 新建子目录会断言崩溃，预建的没事）。
+  **注意（boot-1 勘误）**：EFI 写入从未失败——boot-1 的报告和 log 在设备上
+  活过了后续引导（preserve_log 重命名成功、截断重写成功）；Windows 侧看不到
+  是**休眠恢复后卷元数据陈旧**（宿主写的文件可见、EFI 写的不可见；重启或
+  DiskGenius 读原始卷即恢复）。log 梯就是为这类文件级不可见兜底的。
+  CAND 行自 v2.2.3-acpi.5 起带 `table N` 字段（报告 TABLE 全在前、CAND 在后，
+  没有索引则 `--from-scan` 无法归属——首版转换器曾把 CAND 全挂到最后一张表，
+  2026-12-15 修复）。
+- **`mode patch`**（或缺省 mode 行 = patch，向后兼容全部已发描述符）：写档——
+  整表 SHA-256 钉死身份（不符 = 拒，零写入）；edits 两种形态：
+
+  ```text
+  mode patch
+  table SSDT AdlP_2MR
+  sha256 <64 位十六进制：目标表全表 SHA-256>
+  edit <表内偏移，0x.. 或十进制> <旧字节 hex> <新字节 hex>     # 偏移形态（原始）
+  edit method _OFF parent PXP_ pick 6                          # v2 定位形态（无偏移）
+  ```
+
+规则（写档）：所有 edit 先验后写（偏移形态验旧字节；定位形态按结构规则
+解析方法体——歧义/缺失即拒），旧/新同长（AML 长度前缀纪律），表头与校验和
+字节（偏移 9）不可编辑（校验和由 loader 重算）；定位形态的新字节 =
+`Return(0)` + NoOp 同长填充。写后**读回验证**（新字节在位、签名未动、全表
+校验和为零）是唯一成功判据，失败即回滚并响亮记 FAIL。只在 CONFIRM 通过后
+执行（TX 相、EBS-WATCH 之前）；效果易失（表每次引导从 flash 重建，每引导
+重放），与 gsetupmod 的持久 setup 写方向相反。TU106 真机验证阶梯（
+2026-12-15 全绿闭环，[tu106-scan-redo-1215](evidence/tu106-scan-redo-1215/README.md)）：
+OVMF 三档冒烟（[acpi-patch-tiers-ovmf](evidence/acpi-patch-tiers-ovmf/README.md)）
+→ TU106 scan 轮（报告点名 PG00._OFF，1 靶 23 notes，与 sim 金标一致）
+→ TU106 patch 轮（locator 真机首秀：`edit method _OFF parent PG00 pick 1`
+自解析到同一体窗 0x5df..0x5f9，读回验证 FINAL 1/1）。
+- **`mode all` / tx.ini `acpi_patch = all`（描述符-free 全靶档；`v2.2.3-acpi.6` 的旧 `auto` 档在 v2.2.3-acpi.9 改名 `all`，旧 `auto` 已移除）**：
+  描述符-free
+  写档——同引导内 loader 自己扫表 → 强 `_ADR` 锚门（弱锚/无锚永不写，只读
+  scan 档仍可看）→ 复用规则 a/b/c 分类 → 每靶合成同长 `Return(0)+NoOp`
+  edit → **全部目标表先 `verify_edits`（旧字节+越界）通过后才开始写** → 逐表
+  `apply` + 读回（新字节+签名+校验和）→ 任一失败把本 boot 已改表全部回滚并
+  验证；靶数超 `MAX_EDITS`/触顶 `MAX_TARGETS`、同表字节重复候选、体窗非法
+  （<2 B 或 >1024 B）或表内体窗重叠 = 全拒零写入。日志前缀沿用 `ACPI-AUTO:`
+  （`tier armed` / `TABLE[i]` / `CAND` / `NOTE` / `REFUSED` / `PASS` / `FINAL`），
+  不写 `\acpi-scan.txt`（日志即证据）；`mode all` 文件不允许任何 `table`/
+  `sha256`/`edit` 行（fail-closed）。仍在 CONFIRM 通过分支内执行、易失每引导
+  重放。OVMF 冒烟（接线/拒绝路径）见
+  [acpi-auto-ovmf](evidence/acpi-auto-ovmf/README.md)；正向写路径宿主测试
+  （TU106 9 表金标 + 合成表幂等回读）见 `sim/tests/acpi_scan.rs`。G614JV
+  真机单引导首测**一次成功**（2026-12-15：19 表 2 靶 → 双 PASS 读回 →
+  `FINAL 2/2`，结果表哈希与描述符轮逐位一致；
+  [ad107-28e0-auto-first-1215](evidence/ad107-28e0-auto-first-1215/README.md)）。
+- **`mode d3` / `mode gc6` / tx.ini `acpi_patch = D3|GC6`（消融档，v2.2.3-acpi.8）**：
+  两档都是描述符-free 写档（同 `all`：强 `_ADR` 锚、先验后写、读回/回滚、
+  日志前缀 `ACPI-AUTO:`，不写 `acpi-scan.txt`，仅 CONFIRM 通过后执行、易失重放）：
+  - `d3` = 只应用 rule-a/b D3/断轨靶（`PowerResource._OFF` 与 rule-b 断轨助手），
+    不产生 rule-c `GC6I` 编辑；无该靶时零写入并记 NOTE。**现场结果
+    （2026-12-15，G614JV，业主判读）：D3-only 档为 positive——解锁成功**
+    （[ad107-28e0-d3-only-1215](evidence/ad107-28e0-d3-only-1215/README.md)）。
+  - `gc6` = 只应用 rule-c `GC6I` no-op 靶；不生成 rule-a/b（`_OFF`/断轨助手）
+    编辑，故 D3cold/断轨方法保持原厂实现。
+  - 实机使用时若盘上仍有旧 `\tx-acpi-patch.txt`（含 `mode patch` 或已移除的旧 `mode auto`），
+    先删除或改成与 ini 一致的 `mode all` / `mode d3` / `mode gc6`，否则 `INI-REFUSED` 或解析拒收。
+  - 用途：在 `all` 全靶基线上做“纯 D3/断轨”“纯 GC6”单变量现场
+    消融；`all` 为全靶描述符-free 档（全 classify 靶 no-op，与 v2.2.3-acpi.6 逐位一致），
+    默认（无 ini 键/无文件）仍为惰性。
 
 这些只在 evidence 指引里点名出现；写成 ini 键会得到 unknown-key 警告。
 零字节文件本身就是"你得知道它存在才能设"的使用门槛，保留。
@@ -144,6 +241,10 @@ rebar_then_tx
 reconnect = off
 ```
 
+诊断臂：`rebar = 11/9` + `rebar_force`（或 `\tx-rebar-force.txt`）强制跳过
+整除/floor 判据，用于隔离“判据 vs 平台”；它会把 D#324 的 `floor==0`
+挂死形状也放行，日志出现 `REBAR: FORCE`。挂了完全断电，不在同会话重试。
+
 已验证机器的快速诊断盘：
 
 ```ini
@@ -154,7 +255,7 @@ output = ultrafast
 ## 实现说明
 
 - 解析器/模式表在 workspace 成员 `txini/`（no_std + alloc，romcore 模式），
-  host 测试直接跑真码（17 用例：BOM/编码/行尾/重复键/冲突/越界/rebar 形状）。
+  host 测试直接跑真码（20 用例：BOM/编码/行尾/重复键/冲突/越界/rebar 形状）。
 - loader 侧 `loader/src/config.rs`：boot 最先 `config::init()`（logger 之前，
   静默采集），logger 起来后回放 `INI-WARNING:` / `INI-REFUSED:`；拒绝 =
   GPU 零写入、交回固件 boot manager。
